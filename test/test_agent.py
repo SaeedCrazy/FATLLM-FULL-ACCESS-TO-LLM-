@@ -4,6 +4,7 @@ No network, no root needed (a few tests skip without openssl).
 
     python3 -m unittest discover -s test -v
 """
+import importlib.util
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -83,6 +85,56 @@ class Client(object):
         if mid is not None:
             msg["id"] = mid
         return self.call("/mcp", json.dumps(msg).encode(), "POST", {"Content-Type": "application/json"})
+
+
+class ConnectProxy(object):
+    """A minimal HTTP CONNECT proxy (like a VPN client's local port) that records its targets."""
+
+    def __init__(self):
+        self.targets = []
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.one, args=(c,), daemon=True).start()
+
+    def one(self, c):
+        try:
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += c.recv(4096)
+            target = head.split(b" ")[1].decode()
+            self.targets.append(target)
+            host, port = target.rsplit(":", 1)
+            up = socket.create_connection((host, int(port)), 10)
+            c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+
+            def pipe(a, b):
+                try:
+                    while True:
+                        d = a.recv(65536)
+                        if not d:
+                            break
+                        b.sendall(d)
+                except OSError:
+                    pass
+                for x in (a, b):
+                    try:
+                        x.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+            threading.Thread(target=pipe, args=(up, c), daemon=True).start()
+            pipe(c, up)
+        except Exception:
+            c.close()
 
 
 def start_agent(env, cwd=None):
@@ -474,7 +526,8 @@ class NodeTest(unittest.TestCase):
                             FATLLM_CONF=os.path.join(cls.tmp, "node.env"),
                             FATLLM_UI=os.path.join(cls.node_dir, "ui.sh"),
                             FATLLM_CLI_DEST=os.path.join(cls.node_dir, "fatllm"), FATLLM_POLL_WAIT="2",
-                            FATLLM_RESTART="true", _AGENT=os.path.join(cls.node_dir, "agent.py"))
+                            FATLLM_RESTART="true", FATLLM_HUB_SNI="www.example.com",  # a cover TLS name
+                            FATLLM_HUB_SNIS="www.speedtest.net", _AGENT=os.path.join(cls.node_dir, "agent.py"))
         with open(cls.node_env["FATLLM_CONF"], "w") as f:
             f.write("FATLLM_ROLE=node\nFATLLM_HUB=%s\n" % cls.node_env["FATLLM_HUB"])
         cls.node = start_agent(dict(cls.node_env))
@@ -501,7 +554,30 @@ class NodeTest(unittest.TestCase):
         self.assertFalse(node["joining"])        # the join token is used up on first contact
         self.assertEqual(node["version"], "2.0.0")
         with open(os.path.join(self.tmp, "node-state", "node.json")) as f:
-            self.assertTrue(json.load(f)["connected"])
+            st = json.load(f)
+        self.assertTrue(st["connected"])
+        self.assertEqual(st["via"], "TLS name www.example.com")     # pinned cert, cover name
+
+    def test_b_join_line_tries_cover_names(self):
+        code, r = self.c.json("/admin/servers", {"name": "linetest"})
+        line = r["command"]
+        self.assertTrue(line.startswith("for h in www.speedtest.net www.digikala.com"), line)
+        self.assertIn("127.0.0.1; do", line)                       # the bare address is the last try
+        home = tempfile.mkdtemp()
+        try:
+            # run the real line, but stop before it would install anything on this machine
+            runnable = line.split(" && bash ~/.fatllm-join")[0] + " && echo JOINED"
+            p = subprocess.run(["bash", "-c", runnable], env=dict(os.environ, HOME=home, NO_PROXY="*", no_proxy="*"),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+            self.assertIn(b"JOINED", p.stdout, p.stdout)
+            with open(os.path.join(home, ".fatllm-join")) as f:
+                script = f.read()
+            self.assertIn("SNI='www.speedtest.net'", script)       # the first name got through
+            self.assertIn("SNIS='www.speedtest.net,www.digikala.com,", script)
+            self.assertIn("NODE_TOKEN='node_", script)
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+            self.c.json("/admin/servers/remove", {"name": "linetest"})
 
     def test_run_on_node(self):
         code, h, body = self.c.call("/run?on=iran", b"echo on-node; exit 5", "POST")
@@ -588,22 +664,26 @@ class NodeTest(unittest.TestCase):
             self.assertEqual(f.read(), pem)
         self.assertEqual(oct(os.stat(ca).st_mode & 0o777), "0o600")
 
-    def test_zz_leave(self):
+    def test_zz_leave_through_a_proxy(self):
+        proxy = ConnectProxy()
         code, r = self.c.json("/admin/servers", {"name": "leaver"})
         join = re.search(r"/(join_[A-Za-z0-9_-]+)", r["command"]).group(1)
         _, _, script = self.c.call("", base="https://127.0.0.1:%d/%s" % (self.port, join))
         token = re.search(r"NODE_TOKEN='(node_[^']+)'", script.decode()).group(1)
-        env = dict(self.node_env, FATLLM_NAME="leaver", FATLLM_NODE_TOKEN=token,
+        env = dict(self.node_env, FATLLM_NAME="leaver", FATLLM_NODE_TOKEN=token, FATLLM_HUB_SNI="",
+                   FATLLM_PROXY="http://127.0.0.1:%d" % proxy.port,
                    FATLLM_STATE_DIR=os.path.join(self.tmp, "leaver-state"), FATLLM_LOG_DIR=os.path.join(self.tmp, "leaver-log"))
         env.pop("_AGENT")
         node = start_agent(dict(env))
         try:
             self.assertTrue(wait_until(lambda: self.online("leaver"), 20))
+            self.assertIn("127.0.0.1:%d" % self.port, proxy.targets)   # it really went through the proxy
             p = subprocess.run([sys.executable, AGENT, "admin", "leave"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             self.assertEqual(p.returncode, 0, p.stderr)
             _, r = self.c.json("/servers?json=1", method="GET")
             self.assertFalse(any(s["name"] == "leaver" for s in r["servers"]))
         finally:
+            proxy.sock.close()
             node.terminate()
             node.wait(5)
 
@@ -632,6 +712,73 @@ class NodeTest(unittest.TestCase):
             with open(os.path.join(self.tmp, "node-state", "node.json")) as f:
                 return "join again" in json.load(f).get("error", "")
         self.assertTrue(wait_until(removed, 40))
+
+
+# =============================================================================================== node link
+
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl")
+class LinkTest(unittest.TestCase):
+    """A node whose TLS name gets blocked moves on to the next name and remembers it."""
+
+    def test_blocked_name_is_replaced_and_remembered(self):
+        tmp = tempfile.mkdtemp()
+        crt, key = make_cert(tmp)
+        sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        sctx.load_cert_chain(crt, key)
+        seen = []
+
+        def by_name(sslobj, name, ctx):          # a network that cuts one name, like a filter would
+            seen.append(name)
+            return ssl.ALERT_DESCRIPTION_HANDSHAKE_FAILURE if name == "blocked.example" else None
+        sctx.sni_callback = by_name
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        port = srv.getsockname()[1]
+
+        def serve():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                try:
+                    t = sctx.wrap_socket(c, server_side=True)
+                    t.recv(65536)
+                    t.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"ok\": true}")
+                    t.close()
+                except (ssl.SSLError, OSError):
+                    c.close()
+        threading.Thread(target=serve, daemon=True).start()
+        conf = os.path.join(tmp, "node.env")
+        with open(conf, "w") as f:
+            f.write("FATLLM_ROLE=node\nFATLLM_HUB_SNI=blocked.example\n")
+        env = {"FATLLM_ROLE": "node", "FATLLM_HUB": "https://127.0.0.1:%d" % port, "FATLLM_NODE_TOKEN": "node_" + "n" * 43,
+               "FATLLM_HUB_CA": crt, "FATLLM_HUB_SNI": "blocked.example", "FATLLM_HUB_SNIS": "ok.example,other.example",
+               "FATLLM_CONF": conf, "FATLLM_PROXY": ""}
+        old = {k: os.environ.get(k) for k in env}
+        try:
+            os.environ.update(env)
+            spec = importlib.util.spec_from_file_location("fatllm_agent_linktest", AGENT)
+            agent = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(agent)
+            link = agent.HubLink()
+            self.assertEqual(link.names, ["blocked.example", "ok.example", "other.example", ""])
+            for _ in range(2):                   # two failures with the blocked name...
+                with self.assertRaises(Exception):
+                    link.post("/node/poll", {}, 5)
+            self.assertEqual(link.post("/node/poll", {}, 5), {"ok": True})   # ...then the next name
+            self.assertEqual(seen, ["blocked.example", "blocked.example", "ok.example"])
+            with open(conf) as f:
+                self.assertIn("FATLLM_HUB_SNI=ok.example", f.read())          # remembered for next time
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            srv.close()
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 # =============================================================================================== keys store

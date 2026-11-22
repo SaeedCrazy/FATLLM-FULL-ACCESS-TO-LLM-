@@ -172,6 +172,11 @@ show_status() {
   done
   if api GET /info >/dev/null 2>&1; then ui_dot good "self-test" "answers on port ${FATLLM_PORT:-?}"
   else ui_dot bad "self-test" "no answer"; bad=1; fi
+  # through this server's own public address: catches a local firewall (some providers can't loop back)
+  local pub
+  pub="$(curl -sk --noproxy '*' --max-time 6 -o /dev/null -w '%{http_code}' "${FATLLM_PUBLIC_URL:-https://0}/" 2>/dev/null || true)"
+  if [ -n "$pub" ] && [ "$pub" != 000 ]; then ui_dot good "public" "${FATLLM_PUBLIC_URL#https://} answers"
+  else ui_dot warn "public" "no answer via ${FATLLM_PUBLIC_URL#https://}"; fi
   ui_head "SERVERS"
   print_servers || true
   echo
@@ -312,6 +317,8 @@ node_status() {
   ui_rule
   ui_kv "hub" "${FATLLM_HUB:-?}"
   ui_kv "name" "${FATLLM_NAME:-?}"
+  if [ -n "${FATLLM_HUB_CA:-}" ]; then ui_kv "tls name" "${FATLLM_HUB_SNI:-none} (tries others itself)"; fi
+  if [ -n "${FATLLM_PROXY:-}" ]; then ui_kv "proxy" "$FATLLM_PROXY"; fi
   ui_rule
   note "It dials out to the hub: no open port"
   note "needed. Key and panel live on the hub."

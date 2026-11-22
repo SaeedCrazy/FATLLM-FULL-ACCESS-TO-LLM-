@@ -30,6 +30,7 @@ Hub HTTP API (after the key; add ?on=<server> to target a node):
 """
 import base64
 import errno
+import http.client
 import fcntl
 import hashlib
 import hmac
@@ -80,6 +81,16 @@ LEGACY_EXPIRES = int(ENV("FATLLM_EXPIRES", "0") or 0)
 HUB_URL = ENV("FATLLM_HUB", "").strip().rstrip("/")
 NODE_TOKEN = ENV("FATLLM_NODE_TOKEN", "").strip()
 HUB_CA = ENV("FATLLM_HUB_CA", "").strip()
+HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$")
+# A pinned (self-signed) hub is checked by its certificate, not its name, so the node may put an
+# everyday site name in TLS (SNI). Networks that cut TLS sent to a bare IP or to an unknown name
+# (Iran) let such a connection through. HUB_SNI is the name that got through last time.
+HUB_SNI = ENV("FATLLM_HUB_SNI", "").strip()
+HUB_SNIS = [h for h in ENV("FATLLM_HUB_SNIS", "").replace(",", " ").split() if HOST_RE.match(h)]
+HUB_PROXY = ENV("FATLLM_PROXY", "").strip()   # http://host:port on the node (e.g. a VPN client), optional
+# the names a hub offers its nodes, tried in this order (then the bare address)
+COVERS = [h for h in (ENV("FATLLM_COVERS", "") or "www.speedtest.net www.digikala.com www.google.com "
+                      "www.microsoft.com").replace(",", " ").split() if HOST_RE.match(h)]
 RESTART = ENV("FATLLM_RESTART", "systemctl restart fatllm")   # how a node restarts itself (tests: true)
 
 JOBS_DIR = os.path.join(STATE_DIR, "jobs")
@@ -1266,6 +1277,9 @@ JOIN_SCRIPT = r'''#!/usr/bin/env bash
 main() {
 set -euo pipefail
 HUB='@@HUB@@' JOIN='@@JOIN@@' NAME='@@NAME@@' NODE_TOKEN='@@NODE_TOKEN@@' PIN='@@PIN@@'
+SNI='@@SNI@@' SNIS='@@SNIS@@'   # TLS name that reached the hub from here; the others to try later
+# the join line saved this script in root's home; it holds a secret, so it does not stay there
+case "${BASH_SOURCE[0]:-}" in */.fatllm-join) rm -f "${BASH_SOURCE[0]}" ;; esac
 if [ -t 1 ]; then G=$'\033[38;5;86m' C=$'\033[38;5;117m' Y=$'\033[38;5;221m' RD=$'\033[38;5;210m' B=$'\033[1m' D=$'\033[2m' R=$'\033[0m'
 else G="" C="" Y="" RD="" B="" D="" R=""; fi
 ok() { printf '  %s✓%s %s\n' "$G" "$R" "$*"; }
@@ -1285,9 +1299,16 @@ if ! command -v python3 >/dev/null 2>&1; then
   else die "install python3, then paste the command again"; fi
 fi
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 6))' || die "python3 is older than 3.6"
+# a local proxy (e.g. a VPN client) if this server only gets out through one
+PROXY="${FATLLM_PROXY:-${https_proxy:-${HTTPS_PROXY:-}}}"
+if [ -n "$PROXY" ] && ! [[ "$PROXY" =~ ^https?://[A-Za-z0-9.:_@-]+/?$ ]]; then warn "ignoring the proxy setting $PROXY"; PROXY=""; fi
+HP="${HUB#https://}"; HUBHOST="${HP%:*}"; HUBPORT="${HP##*:}"; [ "$HUBPORT" = "$HP" ] && HUBPORT=443
 CURL=(curl -fsS --retry 3 --max-time 120)
+BASE="$HUB"
+if [ -n "$PROXY" ]; then CURL+=(-x "$PROXY"); SNI=""
+elif [ -n "$PIN" ] && [ -n "$SNI" ]; then CURL+=(--resolve "$SNI:$HUBPORT:$HUBHOST"); BASE="https://$SNI:$HUBPORT"; fi
 [ -n "$PIN" ] && CURL+=(-k --pinnedpubkey "$PIN")
-fetch() { "${CURL[@]}" "$HUB/$JOIN/$1" -o "$2" </dev/null || die "could not download $1 from the hub"; }
+fetch() { "${CURL[@]}" "$BASE/$JOIN/$1" -o "$2" </dev/null || die "could not download $1 from the hub"; }
 if [ -f /etc/fatllm/fatllm.env ] && grep -q '^FATLLM_ROLE=hub' /etc/fatllm/fatllm.env; then
   die "this server is a hub itself; to join another hub, run 'fatllm uninstall' here first"
 fi
@@ -1317,6 +1338,9 @@ FATLLM_NAME=$NAME
 FATLLM_HUB=$HUB
 FATLLM_NODE_TOKEN=$NODE_TOKEN
 FATLLM_HUB_CA=$CA
+FATLLM_HUB_SNI=$SNI
+FATLLM_HUB_SNIS=$SNIS
+FATLLM_PROXY=$PROXY
 FATLLM_STATE_DIR=/var/lib/fatllm
 FATLLM_LOG_DIR=/var/log/fatllm
 EOF
@@ -1350,15 +1374,17 @@ for _ in $(seq 1 40); do
   sleep 0.5
 done
 warn "Installed; not connected yet. It keeps trying."
-warn "This server must reach $HUB"
+why="$(sed -n 's/.*"error": "\([^"]*\)".*/\1/p' /var/lib/fatllm/node.json 2>/dev/null || true)"
+[ -n "$why" ] && warn "Last try: $why"
 warn "Check with: fatllm status"
 }
 main "$@"
 '''
 
 
-def join_script(join, hub_url):
-    """The installer a new server downloads with its join token. Re-issues the node's token."""
+def join_script(join, hub_url, sni=""):
+    """The installer a new server downloads with its join token. Re-issues the node's token.
+    sni: the TLS name the join line got through with (the node starts with it)."""
     node_token = new_token("node_")
 
     def upd(d):
@@ -1368,18 +1394,30 @@ def join_script(join, hub_url):
     with LINKS_LOCK:
         LINKS.pop(join["name"], None)
     pin = cert_pin(TLS_CERT) if MODE == "direct" and TLS_CERT else ""
+    host = urlsplit(hub_url).hostname or ""
+    if not pin or not HOST_RE.match(sni or "") or sni == host:
+        sni = ""
     s = JOIN_SCRIPT
     for k, v in (("@@HUB@@", hub_url), ("@@JOIN@@", join["token"]), ("@@NAME@@", join["name"]),
-                 ("@@NODE_TOKEN@@", node_token), ("@@PIN@@", pin)):
+                 ("@@NODE_TOKEN@@", node_token), ("@@PIN@@", pin), ("@@SNI@@", sni),
+                 ("@@SNIS@@", ",".join(COVERS) if pin else "")):
         s = s.replace(k, v)
     return s
 
 
 def join_command(join_token, hub_url):
+    """The one line the owner pastes on a new server. With a pinned hub it tries the cover names,
+    then the bare address, and runs the installer that came through (the pin makes sure it is
+    the hub's); each failed try prints curl's reason, which tells what the network blocks."""
     pin = cert_pin(TLS_CERT) if MODE == "direct" and TLS_CERT else ""
-    if pin:
-        return "curl -fsSk --pinnedpubkey '%s' %s/%s | bash" % (pin, hub_url, join_token)
-    return "curl -fsS %s/%s | bash" % (hub_url, join_token)
+    if not pin:
+        return "curl -fsS %s/%s | bash" % (hub_url, join_token)
+    u = urlsplit(hub_url)
+    host, port = u.hostname, u.port or 443
+    return ("for h in %s; do curl -fsSk --connect-timeout 10 --pinnedpubkey '%s' --resolve \"$h:%d:%s\" "
+            "\"https://$h:%d/%s?sni=$h\" -o ~/.fatllm-join && break; done && bash ~/.fatllm-join "
+            "|| echo 'FATLLM: not joined; send this screen to your AI'"
+            % (" ".join(COVERS + [host]), pin, port, host, port, join_token))
 
 
 def parse_duration(value):
@@ -1604,7 +1642,7 @@ class Handler(BaseHTTPRequestHandler):
             if kind == "node":
                 return self.route_node(rec, path)
             if kind == "join":
-                return self.route_join(rec, path)
+                return self.route_join(rec, path, q)
             LAST_USED[rec["name"]] = now()
             self.ctx = {"ip": ip, "who": rec["name"]}
             return self.route_key(rec, path, q)
@@ -2059,12 +2097,14 @@ class Handler(BaseHTTPRequestHandler):
         return self.send(404, "not found\n")
 
     # --- a new server downloading its installer
-    def route_join(self, join, path):
+    def route_join(self, join, path, q):
         if self.command not in ("GET", "HEAD"):
             return self.send(405, "use GET\n")
         if path in ("/", ""):
-            audit({"a": "join-download", "name": join["name"], "ip": self.client_ip()})
-            return self.send(200, join_script(join, self.root()), "text/x-shellscript; charset=utf-8")
+            sni = str(q.get("sni") or "")[:253]
+            audit({"a": "join-download", "name": join["name"], "ip": self.client_ip(),
+                   "detail": "TLS name " + sni if HOST_RE.match(sni) else ""})
+            return self.send(200, join_script(join, self.root(), sni), "text/x-shellscript; charset=utf-8")
         files = {"/agent.py": os.path.abspath(__file__), "/ui.sh": UI_FILE, "/fatllm": CLI_FILE,
                  "/hub.pem": TLS_CERT}
         p = files.get(path)
@@ -2138,24 +2178,148 @@ def node_status(**kw):
         pass
 
 
+class HubHTTPError(Exception):
+    def __init__(self, code):
+        Exception.__init__(self, "the hub answered %s" % code)
+        self.code = code
+
+
+class HubLink(object):
+    """The node's HTTPS calls to its hub (one connection per call; the hub closes each one).
+
+    A pinned hub (self-signed, hub.pem) is verified against its own certificate only, so the TLS
+    name can be a cover name: they are tried in turn (HUB_SNI first, then HUB_SNIS, then none) and
+    the one that works is written back to the settings file. A hub with a public certificate is
+    verified normally, by its real name. FATLLM_PROXY = an HTTP proxy on this server, used with
+    CONNECT, for networks where only a VPN client gets out."""
+
+    def __init__(self):
+        u = urlsplit(HUB_URL)
+        self.host, self.port = u.hostname or "", u.port or 443
+        self.pinned = bool(HUB_CA and os.path.exists(HUB_CA))
+        if self.pinned:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False              # the name is a cover; the pinned certificate is the check
+            ctx.verify_mode = ssl.CERT_REQUIRED
+            ctx.load_verify_locations(cafile=HUB_CA)  # only the hub's own certificate is trusted
+            names = [HUB_SNI] + HUB_SNIS + [""]
+        else:
+            ctx = ssl.create_default_context()
+            names = [self.host]
+        try:
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        except (AttributeError, ValueError):
+            pass
+        self.ctx = ctx
+        self.names = []
+        for n in names:
+            if self.pinned and n and (n == self.host or not HOST_RE.match(n)):
+                n = ""                              # an address is never a TLS name: send none
+            if n not in self.names:
+                self.names.append(n)
+        self.i = 0
+        self.fails = 0
+        self.saved = HUB_SNI
+        self.lock = threading.Lock()
+        pu = urlsplit(HUB_PROXY) if HUB_PROXY else None
+        self.proxy = (pu.hostname, pu.port or 8080) if pu and pu.hostname else None
+
+    @property
+    def sni(self):
+        return self.names[self.i % len(self.names)]
+
+    def describe(self):
+        d = "TLS name %s" % (self.sni or "none") if self.pinned else "public certificate"
+        return d + (", proxy %s:%d" % self.proxy if self.proxy else "")
+
+    def _open(self, timeout, sni):
+        if self.proxy:
+            sock = socket.create_connection(self.proxy, timeout)
+            target = ("[%s]:%d" if ":" in self.host else "%s:%d") % (self.host, self.port)
+            try:
+                sock.sendall(("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n" % (target, target)).encode("ascii"))
+                resp = b""
+                while b"\r\n\r\n" not in resp:
+                    chunk = sock.recv(4096)
+                    if not chunk or len(resp) > 65536:
+                        raise OSError("the proxy closed the connection")
+                    resp += chunk
+                status = resp.split(b"\r\n", 1)[0].decode("latin-1")
+                if status.split(" ")[1:2] != ["200"]:
+                    raise OSError("the proxy refused: %s" % status)
+            except Exception:
+                sock.close()
+                raise
+        else:
+            sock = socket.create_connection((self.host, self.port), timeout)
+        try:
+            return self.ctx.wrap_socket(sock, server_hostname=sni or None)
+        except Exception:
+            sock.close()
+            raise
+
+    def post(self, path, obj, timeout):
+        sni = self.sni
+        body = json.dumps(obj).encode("utf-8")
+        try:
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+            conn.sock = self._open(timeout, sni)
+            try:
+                conn.request("POST", "/" + NODE_TOKEN + path, body=body, headers={"Content-Type": "application/json"})
+                r = conn.getresponse()
+                data = r.read()
+            finally:
+                conn.close()
+        except Exception:
+            self._failed(sni)
+            raise
+        self._worked(sni)
+        if r.status != 200:
+            raise HubHTTPError(r.status)
+        return json.loads(data.decode("utf-8") or "{}")
+
+    def post_any(self, path, obj, timeout):
+        """Try every name once (for one-off calls such as leave)."""
+        last = None
+        for _ in range(len(self.names)):
+            try:
+                return self.post(path, obj, timeout)
+            except HubHTTPError:
+                raise
+            except Exception as e:
+                last = e
+                with self.lock:
+                    self.i += 1
+                    self.fails = 0
+        raise last
+
+    def _failed(self, sni):
+        with self.lock:
+            if sni != self.sni:
+                return                      # another call already moved on
+            self.fails += 1
+            if self.fails >= 2 and len(self.names) > 1:
+                self.i += 1                 # this name seems blocked: try the next one
+                self.fails = 0
+
+    def _worked(self, sni):
+        with self.lock:
+            self.fails = 0
+            if not self.pinned or sni == self.saved:
+                return
+            self.saved = sni
+        if persist_conf("FATLLM_HUB_SNI", sni):
+            print("the hub is reached with TLS name %s; remembered" % (sni or "none"), flush=True)
+
+
 def node_main():
     if not HUB_URL or len(NODE_TOKEN) < 20:
         sys.exit("FATLLM_HUB and FATLLM_NODE_TOKEN are needed; join again from the hub.")
     ensure_dirs(STATE_DIR, JOBS_DIR, LOG_DIR)
-    sctx = ssl.create_default_context()
-    if HUB_CA and os.path.exists(HUB_CA):
-        sctx.load_verify_locations(cafile=HUB_CA)
-    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=sctx),
-                                         urllib.request.ProxyHandler({}))
-    base = HUB_URL + "/" + NODE_TOKEN
+    link = HubLink()
+    post = link.post
     workers = threading.BoundedSemaphore(32)
-    print("fatllm %s node '%s' -> %s" % (VERSION, NAME, HUB_URL), flush=True)
-
-    def post(path, obj, timeout):
-        req = urllib.request.Request(base + path, data=json.dumps(obj).encode("utf-8"), method="POST",
-                                     headers={"Content-Type": "application/json"})
-        with opener.open(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8") or "{}")
+    print("fatllm %s node '%s' -> %s (%s)" % (VERSION, NAME, HUB_URL, link.describe()), flush=True)
 
     def handle(item):
         try:
@@ -2189,20 +2353,21 @@ def node_main():
                 print("connected to the hub", flush=True)
             connected = True
             backoff = 1
-            node_status(connected=True, last_ok=now(), hub_name=r.get("hub"))
+            node_status(connected=True, last_ok=now(), hub_name=r.get("hub"), via=link.describe())
             for item in r.get("requests") or []:
                 workers.acquire()
                 threading.Thread(target=handle, args=(item,), daemon=True).start()
-        except urllib.error.HTTPError as e:
+        except HubHTTPError as e:
             connected = False
             msg = ("the hub does not know this server any more (removed?); join again" if e.code == 404
                    else "the hub answered %s" % e.code)
-            node_status(connected=False, error=msg)
+            node_status(connected=False, error=msg, via=link.describe())
             time.sleep(60 if e.code == 404 else min(backoff, 30))
             backoff = min(backoff * 2, 30)
         except Exception as e:
             connected = False
-            node_status(connected=False, error="cannot reach the hub: %s" % (getattr(e, "reason", None) or e))
+            node_status(connected=False, error="cannot reach the hub (%s): %s" % (
+                link.describe(), getattr(e, "reason", None) or e or type(e).__name__), via=link.describe())
             time.sleep(backoff)
             backoff = min(backoff * 2, 30)
 
@@ -2350,16 +2515,8 @@ def admin(argv):
     elif cmd == "leave":                    # node: tell the hub to forget this server
         if ROLE != "node" or not HUB_URL or not NODE_TOKEN:
             raise OpError(400, "this server is not connected to a hub")
-        sctx = ssl.create_default_context()
-        if HUB_CA and os.path.exists(HUB_CA):
-            sctx.load_verify_locations(cafile=HUB_CA)
-        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=sctx),
-                                             urllib.request.ProxyHandler({}))
-        req = urllib.request.Request(HUB_URL + "/" + NODE_TOKEN + "/node/leave", data=b"{}", method="POST",
-                                     headers={"Content-Type": "application/json"})
         try:
-            with opener.open(req, timeout=20) as r:
-                r.read()
+            HubLink().post_any("/node/leave", {}, 20)
         except Exception as e:
             raise OpError(503, "the hub did not answer (%s)" % (getattr(e, "reason", None) or e))
         print("left")

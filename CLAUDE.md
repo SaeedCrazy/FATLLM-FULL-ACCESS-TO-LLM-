@@ -48,6 +48,15 @@ ask them to run `fatllm status` on the hub and send the output.
   `curl -fsSk --pinnedpubkey 'sha256//PIN' https://hub/join_XXX | bash` (pin = the hub's key, so
   the download cannot be swapped); it installs the node with its own node token and the hub's
   certificate as its CA. Join tokens live 2 h and die on first contact.
+- **Getting out of filtered networks (Iran):** a TLS connection to a bare IP carries no name (SNI), and
+  filters reset it (curl error 35 "Connection reset by peer" right after the hello). A pinned hub is
+  verified by its certificate alone, so nodes send a cover name instead: the join line loops over
+  `COVERS` (`FATLLM_COVERS` on the hub; default www.speedtest.net, www.digikala.com, www.google.com,
+  www.microsoft.com) and then the bare address, with `--resolve`, and passes the name that worked as
+  `?sni=`. The node (`HubLink`) starts with it (`FATLLM_HUB_SNI`), moves to the next name after two
+  failures in a row and writes the working one back. `FATLLM_PROXY` (or https_proxy when the line is
+  run) sends the node through a local HTTP proxy such as a VPN client. A failed join line prints
+  curl's reason for every name it tried: that output says what the network blocks.
 - **One op layer** (`run job jobs stat list read write commit info stats audit ping`, plus node-only
   `update set_hub uninstall`): the same code serves local and remote calls. `?on=NAME` / MCP
   `server` pick the target.
