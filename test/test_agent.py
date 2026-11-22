@@ -266,6 +266,20 @@ class HubTest(unittest.TestCase):
             self.assertIn("30m, 12h, 7d", out)
             rc, out = run("log", "5")
             self.assertEqual(rc, 0, out)
+            # auto-connect over SSH: a fake ssh that refuses -> clean error, no install, token kept
+            fake_ssh = os.path.join(tmp, "bin", "ssh")
+            with open(fake_ssh, "w") as f:
+                f.write('#!/bin/sh\necho "Permission denied (publickey,password)." >&2\nexit 255\n')
+            os.chmod(fake_ssh, 0o755)
+            keyf = os.path.join(tmp, "id_test")
+            open(keyf, "w").close()
+            rc, out = run("add-server", "viassh", "--host", "198.51.100.9", "--user", "root", "--identity", keyf)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("could not log in", out)
+            self.assertIn("Permission denied", out)
+            rc, out = run("servers")                        # the join token was created, server pending
+            self.assertIn("viassh", out)
+            self.assertEqual(self.c.json("/admin/servers/remove", {"name": "viassh"})[0], 200)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -426,6 +440,16 @@ class HubTest(unittest.TestCase):
         self.assertTrue(any(x["name"] == "ir-1" and x["joining"] for x in s["servers"]))
         self.assertEqual(self.c.json("/admin/servers", {"name": "main"})[0], 400)
         self.assertEqual(self.c.json("/admin/servers/remove", {"name": "ir-1"})[0], 200)
+
+    def test_server_join_window(self):
+        _, r = self.c.json("/admin/servers", {"name": "w-def"})
+        self.assertAlmostEqual(r["expires"] - time.time(), 2 * 3600, delta=120)   # default 2h
+        _, r = self.c.json("/admin/servers", {"name": "w-long", "for": "7d"})
+        self.assertAlmostEqual(r["expires"] - time.time(), 7 * 86400, delta=600)  # widened window
+        _, r = self.c.json("/admin/servers", {"name": "w-never", "for": "never"})
+        self.assertAlmostEqual(r["expires"] - time.time(), 30 * 86400, delta=600)  # capped at 30d
+        for n in ("w-def", "w-long", "w-never"):
+            self.c.json("/admin/servers/remove", {"name": n})
 
     def test_off_without_cli(self):
         if shutil.which("fatllm") or os.path.exists("/usr/local/bin/fatllm"):
@@ -743,12 +767,34 @@ class LinkTest(unittest.TestCase):
                 except OSError:
                     return
                 try:
-                    t = sctx.wrap_socket(c, server_side=True)
-                    t.recv(65536)
-                    t.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"ok\": true}")
-                    t.close()
+                    t = sctx.wrap_socket(c, server_side=True)    # blocked name: handshake fails here
                 except (ssl.SSLError, OSError):
                     c.close()
+                    continue
+                try:
+                    t.settimeout(5)
+                    req = b""
+                    while b"\r\n\r\n" not in req:                # read the whole request first, so
+                        d = t.recv(4096)                         # closing never resets the client
+                        if not d:
+                            break
+                        req += d
+                    m = re.search(rb"[Cc]ontent-[Ll]ength:\s*(\d+)", req)
+                    body = req.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in req else b""
+                    while m and len(body) < int(m.group(1)):
+                        d = t.recv(4096)
+                        if not d:
+                            break
+                        body += d
+                    t.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"ok\": true}")
+                    try:
+                        t.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                except (ssl.SSLError, OSError):
+                    pass
+                finally:
+                    t.close()
         threading.Thread(target=serve, daemon=True).start()
         conf = os.path.join(tmp, "node.env")
         with open(conf, "w") as f:

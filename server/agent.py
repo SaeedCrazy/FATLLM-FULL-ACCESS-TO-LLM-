@@ -1976,14 +1976,19 @@ class Handler(BaseHTTPRequestHandler):
             if not NAME_RE.match(name) or name == NAME:
                 raise OpError(400, "a server name uses letters, digits, - and _ (up to 32), and is not '%s'" % NAME)
             token = new_token("join_")
+            ttl = JOIN_TTL
+            if body.get("for"):   # a wider paste window; the connection itself never expires
+                raw = parse_duration(body["for"])   # 0 = "never": use the 30-day maximum
+                ttl = 30 * 86400 if raw == 0 else clamp(raw - now(), 300, 30 * 86400, JOIN_TTL)
+            expires = now() + ttl
 
             def upd(d):
                 d["joins"] = [j for j in d["joins"] if j["name"] != name and j.get("expires", 0) > now()]
-                d["joins"].append({"name": name, "token": token, "expires": now() + JOIN_TTL})
+                d["joins"].append({"name": name, "token": token, "expires": expires})
             STORE.modify(upd)
             audit({"a": "server-add", "key": who, "ip": ip, "name": name})
             return self.send_json(200, {"name": name, "command": join_command(token, self.root()),
-                                        "expires": now() + JOIN_TTL})
+                                        "expires": expires})
         if path == "/admin/servers/remove":
             name = str(body.get("name") or "")
             result = {"removed": name}

@@ -71,6 +71,15 @@ mode_label() { if [ "${FATLLM_MODE:-direct}" = cert ]; then echo "public certifi
 units() { if [ "${FATLLM_MODE:-direct}" = cert ]; then echo "fatllm fatllm-caddy"; else echo fatllm; fi; }
 US=$'\037'
 valid_name() { [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ ]]; }
+pkg_install() {  # install a package with whatever package manager is present
+  if command -v apt-get >/dev/null 2>&1; then apt-get update -qq >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" >/dev/null
+  elif command -v dnf >/dev/null 2>&1; then dnf install -y -q "$@" >/dev/null
+  elif command -v yum >/dev/null 2>&1; then yum install -y -q "$@" >/dev/null
+  elif command -v apk >/dev/null 2>&1; then apk add -q "$@" >/dev/null
+  elif command -v zypper >/dev/null 2>&1; then zypper -q install -y "$@" >/dev/null
+  else return 1; fi
+}
 
 run_installer() {  # the latest install.sh with these options (keeps keys, port and servers)
   local tmp; tmp="$(mktemp -d)"
@@ -224,41 +233,108 @@ show_log() {  # [N] [server]
 }
 
 # ------------------------------------------------------------------ hub: servers
-add_server() {  # NAME [--no-wait]
-  local name="${1:-}" out cmd i st
-  [ -n "$name" ] || die "usage: fatllm add-server NAME   (a short name, e.g. iran)"
+# Wait until the named server reports online (returns 0), or give up.
+wait_online() {  # name [seconds]
+  local name="$1" i tries=$(( ${2:-900} * 2 )) st
+  for i in $(seq 1 "$tries"); do
+    st="$(servers_tsv 2>/dev/null | awk -F'\037' -v n="$name" '$1==n{print $2}' || true)"
+    if [ "$st" = online ]; then ui_spin_end; return 0; fi
+    ui_spin "Waiting for $name${S_ELL:-...} (Ctrl+C = stop)"
+    sleep 0.5
+  done
+  ui_spin_end; return 1
+}
+
+add_server() {  # NAME [--no-wait] [--host IP] [--user root] [--port 22] [--identity FILE] [--for DUR]
+  local name="" host="" user=root sshport=22 ident="" dur="" nowait=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --no-wait) nowait=1; shift ;;
+      --host) host="${2:-}"; shift 2 ;;
+      --user) user="${2:-root}"; shift 2 ;;
+      --port) sshport="${2:-22}"; shift 2 ;;
+      --identity | -i) ident="${2:-}"; shift 2 ;;
+      --for) dur="${2:-}"; shift 2 ;;
+      -*) die "unknown option: $1" ;;
+      *) [ -z "$name" ] && name="$1"; shift ;;
+    esac
+  done
+  [ -n "$name" ] || die "usage: fatllm add-server NAME [--host IP --user root]"
   valid_name "$name" || die "a name uses letters, digits, - and _ (e.g. iran, de-1)"
   [ "$name" != "${FATLLM_NAME:-main}" ] || die "'$name' is this hub's own name; pick another"
   agent_up || die "FATLLM is off here. Turn it on first: fatllm on"
-  out="$(api POST /admin/servers "{\"name\": \"$name\"}")" || exit 1
+  local body cmd out
+  body="{\"name\": \"$name\"${dur:+, \"for\": \"$dur\"}}"
+  out="$(api POST /admin/servers "$body")" || exit 1
   cmd="$(printf '%s' "$out" | jq_py 'print(d["command"])')"
+  if [ -n "$host" ]; then add_server_ssh "$name" "$host" "$user" "$sshport" "$ident" "$cmd"; return; fi
   ui_head "ADD SERVER" "$name"
   echo
-  note "1. SSH into the other server as root."
+  note "1. Log in to your other server as root (SSH)."
   note "2. Paste this one line, press Enter:"
   echo
   printf '%s%s%s\n' "$G" "$cmd" "$R"
   echo
   ui_rule
-  note "Works once, within 2 hours. The other"
-  note "server dials out to this hub, so it needs"
-  note "no open port (fine for a server in Iran)."
+  note "The server dials out to this hub, so it needs"
+  note "no open port (fine for a server in Iran), and the"
+  note "connection then stays up for good."
+  note "Tip: 'fatllm add-server $name --host IP --user root'"
+  note "logs in for you."
   ui_rule
-  [ "${2:-}" = --no-wait ] && return 0
+  [ "$nowait" = 1 ] && return 0
   [ "$UI_TTY" = 1 ] && [ -t 0 ] || return 0
   echo
-  for i in $(seq 1 1800); do
-    st="$(servers_tsv 2>/dev/null | awk -F'\037' -v n="$name" '$1==n{print $2}' || true)"
-    if [ "$st" = online ]; then
-      ok "$name connected. Your AI can use it:"
-      note "srv --on $name 'command'"
-      echo; return 0
+  if wait_online "$name"; then
+    ok "$name connected. Your AI can use it:"
+    note "srv --on $name 'command'"
+    echo
+  fi
+}
+
+# Log in to the owner's other server over SSH and run the one-time join line there. The password
+# is read from the keyboard, passed to ssh through the environment for one call, and never stored,
+# printed or written to a log. An SSH key (--identity) is used instead when given.
+add_server_ssh() {  # name host user port identity cmd
+  local name="$1" host="$2" user="$3" port="$4" ident="$5" cmd="$6"
+  local sshopts=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o NumberOfPasswordPrompts=1 -p "$port")
+  ui_head "AUTO CONNECT" "$name"
+  note "Logging in to $user@$host:$port and installing FATLLM there."
+  echo
+  local out rc=0
+  if [ -n "$ident" ]; then
+    [ -f "$ident" ] || die "no such key file: $ident"
+    say "Connecting with the SSH key $ident"
+    out="$(ssh -i "$ident" "${sshopts[@]}" "$user@$host" "$cmd" 2>&1)" || rc=$?
+  else
+    command -v ssh >/dev/null 2>&1 || die "the 'ssh' command is missing on this hub"
+    if ! command -v sshpass >/dev/null 2>&1; then
+      say "Installing sshpass (for password login)"
+      pkg_install sshpass >/dev/null 2>&1 || true
     fi
-    ui_spin "Waiting for $name${S_ELL:-...} (Ctrl+C = stop)"
-    sleep 0.5
-    : "$i"
-  done
-  ui_spin_end
+    command -v sshpass >/dev/null 2>&1 \
+      || die "password login needs sshpass (install it, or use --identity <keyfile>)"
+    printf '  %sroot password for %s:%s ' "$D" "$host" "$R" >&2
+    local pw; IFS= read -rs pw </dev/tty || die "no password given"
+    printf '\n' >&2
+    [ -n "$pw" ] || die "empty password"
+    # SSHPASS is read by sshpass -e; it stays in this one process and is cleared right after.
+    out="$(SSHPASS="$pw" sshpass -e ssh "${sshopts[@]}" "$user@$host" "$cmd" 2>&1)" || rc=$?
+    pw=""; unset pw
+  fi
+  if [ "$rc" != 0 ] && ! printf '%s' "$out" | grep -q 'Connected to the hub'; then
+    printf '%s\n' "$out" | sed 's/^/    /' | tail -n 6 >&2
+    die "could not log in to $host (ssh exit $rc). Check the IP, user, port and password, or use --identity."
+  fi
+  ok "Installed on $host."
+  echo
+  if wait_online "$name" 120; then
+    ok "$name connected. Your AI can use it:"
+    note "srv --on $name 'command'"
+  else
+    warn "Installed, but $name has not checked in yet. It keeps trying; see: fatllm servers"
+  fi
+  echo
 }
 
 remove_server() {  # NAME [--uninstall]
@@ -398,7 +474,11 @@ hub_menu() {
       2) clear_screen; ui_head "SERVERS"; print_servers || true; echo
          printf '  %s1%s connect   %s2%s remove   %s0%s back\n' "$A" "$R" "$A" "$R" "$A" "$R"
          case "$(ask "  Choose: ")" in
-           1) n="$(ask "  Short name for it (e.g. iran): ")"; [ -n "$n" ] && sub add-server "$n" ;;
+           1) n="$(ask "  Short name for it (e.g. iran): ")"
+              [ -n "$n" ] || { pause; continue; }
+              h="$(ask "  Its IP (Enter = I'll paste the line myself): ")"
+              if [ -n "$h" ]; then u="$(ask "  SSH user [root]: ")"; sub add-server "$n" --host "$h" --user "${u:-root}"
+              else sub add-server "$n"; fi ;;
            2) n="$(ask "  Name to remove: ")"
               if [ -n "$n" ] && yes_no "Remove $n? Its access ends at once."; then
                 if yes_no "Also uninstall FATLLM on $n (if online)?"; then sub remove-server "$n" --uninstall
@@ -406,7 +486,12 @@ hub_menu() {
               fi ;;
          esac
          pause ;;
-      3) n="$(ask "  Name for the new server (e.g. iran): ")"; [ -n "$n" ] && sub add-server "$n"; pause ;;
+      3) n="$(ask "  Name for the new server (e.g. iran): ")"
+         if [ -n "$n" ]; then
+           h="$(ask "  Its IP (Enter = I'll paste the line myself): ")"
+           if [ -n "$h" ]; then u="$(ask "  SSH user [root]: ")"; sub add-server "$n" --host "$h" --user "${u:-root}"
+           else sub add-server "$n"; fi
+         fi; pause ;;
       4) sub status; pause ;;
       5) sub log 30; pause ;;
       6) if agent_up; then yes_no "Turn access off?" && sub off
@@ -489,7 +574,8 @@ usage() {
   ui_cmd "fatllm status" "running? servers?"
   ui_cmd "fatllm log [N]" "what the AI did"
   ui_head "SERVERS"
-  ui_cmd "fatllm add-server N" "connect a server"
+  ui_cmd "fatllm add-server N" "paste a line, or:"
+  ui_cmd "  --host IP --user root" "log in for you"
   ui_cmd "fatllm servers" "list them"
   ui_cmd "fatllm remove-server N" ""
   ui_head "SECURITY"
