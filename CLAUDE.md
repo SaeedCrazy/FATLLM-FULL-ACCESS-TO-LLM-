@@ -14,6 +14,7 @@ anything on their side except the install one-liner, the join line, or a `fatllm
 2. Read `./srv guide` once, then work:
    - `./srv 'command'` runs bash as root on the hub; output and `[exit N]`; srv exits with the same code
    - `./srv --on NAME 'command'` runs it on a joined server (`./srv servers` lists them, online or not)
+   - `./srv --all 'command'` runs it on every online server at once (per-server output, own job id each)
    - `./srv - <<'EOF' ... EOF` for scripts
    - `./srv job <id>` when a command was still running (it keeps running on the server)
    - `./srv get <remote> [local]`, `./srv put <local> <remote> [mode]`, `./srv info` (all take `--on`)
@@ -63,7 +64,9 @@ ask them to run `fatllm status` on the hub and send the output.
 - **No double runs:** clients pass `?id=<8-32 hex>`; asking again with the same id returns the same
   job. Jobs write to log files and survive dropped connections and agent restarts (`KillMode=process`).
 - **Keys:** `/etc/fatllm/keys.json` (0600, flock, reloaded on change): named keys with expiry, nodes,
-  pending joins. A v1 `FATLLM_TOKEN` is migrated as key `main`.
+  pending joins. A v1 `FATLLM_TOKEN` is migrated as key `main`. A key may be read-only (`"ro": true`,
+  `fatllm keys add NAME --read-only`): the agent refuses /run, /file writes, /job kill, /admin and the
+  MCP run_command/write_file tools for it (403) — a safe key to hand a weaker agent.
 - **Local admin:** the hub writes a root-only `/var/lib/fatllm/cli.token`; `fatllm` (through
   `agent.py admin api ...`) sends it as a Bearer header from 127.0.0.1, so the CLI keeps working
   when the main key is expired or rotated, and no secret appears in a process list.

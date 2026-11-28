@@ -4,6 +4,7 @@
 #   srv key <KEY>                    save the key (in ~/.fatllm-key) and test it
 #   srv '<command>'                  run a bash command as root on the hub, print output + [exit N]
 #   srv --on NAME '<command>'        run it on another server connected to the hub
+#   srv --all '<command>'            run it on every online server (hub + connected)
 #   srv - <<'EOF' ... EOF            run a multi-line script from stdin
 #   srv servers                      the hub and its servers (online or not)
 #   srv job <id> [wait]              output/status of a command that was still running
@@ -12,7 +13,7 @@
 #   srv get <remote> [local]         download a file (no local name: print it)
 #   srv put <local> <remote> [mode]  upload a file
 #
-# --on NAME (or -s NAME) works with every command. The key comes from $FATLLM_KEY, else the
+# --on NAME (-s NAME) picks one server; --all runs on all. These work with every command. The key comes from $FATLLM_KEY, else the
 # built-in key, else ~/.fatllm-key. Env: SRV_WAIT (seconds to wait, default 50), SRV_CWD.
 # If the connection drops, srv retries with the same job id: a command never runs twice.
 # Exit status: the remote command's exit code when it finished.
@@ -62,46 +63,75 @@ ON=""
 onq() { [ -n "$ON" ] && printf '&on=%s' "$(urlenc "$ON")"; return 0; }
 rand_id() { od -An -N6 -tx1 /dev/urandom | tr -d ' \n'; }
 
-# Run a command (from stdin). Retries with the same job id when the connection drops or the hub
-# answers 502/503/504, so the command starts at most once. Exits with the remote exit code.
-run_stdin() {
-  local key wait id url tmp http code rcode why tries=0 delay=2
+# Run the command in file $1 on server $ON (global). Prints output, returns the remote exit code
+# (2 on an HTTP/give-up error). Retries with one job id when the connection drops or the hub
+# answers 502/503/504, so the command starts at most once.
+do_run() {
+  local body="$1" key wait id url tmp http code rcode why tries=0 delay=2
   key="$(get_key)"
   wait="${SRV_WAIT:-50}"
   id="$(rand_id)"
   tmp="$(mktemp -d)"
-  cat > "$tmp/body"
   url="$key/run?wait=$wait&id=$id$(onq)"
   [ -n "${SRV_CWD:-}" ] && url="$url&cwd=$(urlenc "$SRV_CWD")"
   while :; do
     rcode=0
     http="$(rc -sS --max-time "$((wait + 120))" -D "$tmp/hdr" -o "$tmp/out" -w '%{http_code}' \
-      -H 'Content-Type: text/plain' --data-binary @"$tmp/body" "$url" 2>"$tmp/err")" || rcode=$?
+      -H 'Content-Type: text/plain' --data-binary @"$body" "$url" 2>"$tmp/err")" || rcode=$?
     if [ "$rcode" = 0 ] && [ "${http:-0}" -lt 500 ]; then break; fi
     if [ "$rcode" = 0 ] && [ "$http" != 502 ] && [ "$http" != 503 ] && [ "$http" != 504 ]; then break; fi
     tries=$((tries + 1))
     if [ "$tries" -gt 6 ]; then
       cat "$tmp/out" 2>/dev/null >&2 || true; cat "$tmp/err" >&2 || true; rm -rf "$tmp"
-      die "gave up after $tries tries (job $id). Check the network policy or run 'fatllm status' on the server."
+      echo "srv: gave up after $tries tries (job $id)${ON:+ on $ON}. Check 'fatllm status' on the server." >&2
+      return 2
     fi
     why="http ${http:-none}"; [ "$rcode" != 0 ] && why="network error $rcode"
-    echo "srv: connection problem ($why); retrying in ${delay}s, job $id" >&2
+    echo "srv: connection problem ($why); retrying in ${delay}s, job $id${ON:+ on $ON}" >&2
     sleep "$delay"; delay=$(( delay * 2 > 30 ? 30 : delay * 2 ))
   done
   cat "$tmp/out"
   code="$(tr -d '\r' < "$tmp/hdr" | awk -F': ' 'tolower($1)=="x-exit-code"{print $2}' | tail -1)"
   rm -rf "$tmp"
-  if [ "${http:-200}" -ge 400 ]; then exit 2; fi
-  [ -n "$code" ] && exit "$code"
-  exit 0
+  if [ "${http:-200}" -ge 400 ]; then return 2; fi
+  [ -n "$code" ] && return "$code"
+  return 0
 }
 
-# Global option: --on NAME / -s NAME (before or after the command word).
-ARGS=()
+# Run a command (from stdin) on $ON. Exits with the remote exit code.
+run_stdin() {
+  local tmp code=0
+  tmp="$(mktemp -d)"; cat > "$tmp/body"
+  do_run "$tmp/body" || code=$?
+  rm -rf "$tmp"
+  exit "$code"
+}
+
+# Run a command (from stdin) on every online server (hub + connected), each with its own job id.
+# Exits non-zero if any server's command failed.
+fleet_run() {
+  local key tmp names n code=0 c
+  key="$(get_key)"
+  tmp="$(mktemp -d)"; cat > "$tmp/body"
+  if ! names="$(rc -fsS --max-time 30 "$key/servers" 2>/dev/null | awk 'NR>1 && ($2=="online"||$2=="hub"){print $1}')"; then
+    rm -rf "$tmp"; die "could not list servers (key wrong, hub off, or network policy?)"
+  fi
+  [ -n "$names" ] || { rm -rf "$tmp"; die "no servers are online"; }
+  for n in $names; do
+    printf '\n===== %s =====\n' "$n"
+    ON="$n" do_run "$tmp/body" || { c=$?; [ "$c" -gt "$code" ] && code=$c; }
+  done
+  rm -rf "$tmp"
+  exit "$code"
+}
+
+# Global options: --on NAME / -s NAME pick one server; --all runs on every online server.
+ARGS=() ALL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --on | -s | --server) ON="${2:-}"; [ -n "$ON" ] || die "usage: srv --on NAME ..."; shift 2 ;;
     --on=*) ON="${1#--on=}"; shift ;;
+    --all | -a) ALL=1; shift ;;
     *) ARGS+=("$1"); shift ;;
   esac
 done
@@ -137,7 +167,7 @@ case "$cmd" in
     rc -fsS --max-time 20 "$k/servers" || die "saved, but the server did not answer"
     ;;
   -)
-    run_stdin
+    [ "$ALL" = 1 ] && fleet_run || run_stdin
     ;;
   servers)
     rc -fsS --max-time 30 "$(get_key)/servers" || die "the server did not answer (key wrong or turned off? network policy?)"
@@ -175,6 +205,6 @@ case "$cmd" in
     rc -sS --retry 3 -T "$2" "$(get_key)/file?$q"
     ;;
   *)
-    printf '%s' "$*" | run_stdin
+    if [ "$ALL" = 1 ]; then printf '%s' "$*" | fleet_run; else printf '%s' "$*" | run_stdin; fi
     ;;
 esac

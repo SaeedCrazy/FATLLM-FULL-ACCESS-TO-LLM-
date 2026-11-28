@@ -250,11 +250,11 @@ add_server() {  # NAME [--no-wait] [--host IP] [--user root] [--port 22] [--iden
   while [ $# -gt 0 ]; do
     case "$1" in
       --no-wait) nowait=1; shift ;;
-      --host) host="${2:-}"; shift 2 ;;
-      --user) user="${2:-root}"; shift 2 ;;
-      --port) sshport="${2:-22}"; shift 2 ;;
-      --identity | -i) ident="${2:-}"; shift 2 ;;
-      --for) dur="${2:-}"; shift 2 ;;
+      --host) [ -n "${2:-}" ] || die "--host needs an IP or hostname"; host="$2"; shift 2 ;;
+      --user) [ -n "${2:-}" ] || die "--user needs a value"; user="$2"; shift 2 ;;
+      --port) [ -n "${2:-}" ] || die "--port needs a value"; sshport="$2"; shift 2 ;;
+      --identity | -i) [ -n "${2:-}" ] || die "--identity needs a key file"; ident="$2"; shift 2 ;;
+      --for) [ -n "${2:-}" ] || die "--for needs a duration (e.g. 7d)"; dur="$2"; shift 2 ;;
       -*) die "unknown option: $1" ;;
       *) [ -z "$name" ] && name="$1"; shift ;;
     esac
@@ -351,13 +351,13 @@ remove_server() {  # NAME [--uninstall]
 
 # ------------------------------------------------------------------ hub: keys
 show_keys() {
-  local out name exp last cur
+  local out name exp kind last cur
   if agent_up && out="$(api GET /admin/keys 2>/dev/null)"; then :; else out="$(adm keys | jq_py 'print(json.dumps({"keys": d}))')"; fi
-  ui_head "KEYS" "every key is full access"
+  ui_head "KEYS" "full access, unless marked read-only"
   echo
-  while IFS=$US read -r name exp last cur; do
-    if [ "$exp" = EXPIRED ]; then ui_dot bad "$name" "expired"
-    else ui_dot good "$name" "$exp $S_DOT_SEP used $last"; fi
+  while IFS=$US read -r name exp kind last cur; do
+    if [ "$exp" = EXPIRED ]; then ui_dot bad "$name" "expired $S_DOT_SEP $kind"
+    else ui_dot good "$name" "$kind $S_DOT_SEP $exp $S_DOT_SEP used $last"; fi
     : "$cur"
   done < <(printf '%s' "$out" | jq_py '
 for k in d["keys"]:
@@ -365,9 +365,9 @@ for k in d["keys"]:
     exp = "no expiry" if not e else ("EXPIRED" if e < time.time() else "until " + time.strftime("%m-%d %H:%M", time.localtime(e)))
     lu = k.get("last_used")
     last = "never" if not lu else ("%dm ago" % ((time.time() - lu) // 60) if time.time() - lu < 7200 else time.strftime("%m-%d", time.localtime(lu)))
-    print("\x1f".join((k["name"], exp, last, str(k.get("current", False)))))')
+    print("\x1f".join((k["name"], exp, "read-only" if k.get("ro") else "full", last, str(k.get("current", False)))))')
   echo
-  note "fatllm keys add NAME [7d]   a separate key"
+  note "fatllm keys add NAME [7d] [--read-only]"
   note "fatllm key NAME             show one"
   note "fatllm keys remove NAME     cut it off"
   echo
@@ -610,7 +610,8 @@ if is_node; then
     log | logs) show_log "${1:-40}" ;;
     off | stop) systemctl disable --now fatllm >/dev/null 2>&1 || true
       ok "Access to this server is off (fatllm on to restore)." ;;
-    on | start) systemctl enable --now fatllm >/dev/null 2>&1; ui_wait "Connecting" 3; node_status ;;
+    on | start) systemctl enable --now fatllm >/dev/null 2>&1 || die "could not start the service (systemctl enable --now fatllm)"
+      ui_wait "Connecting" 3; node_status ;;
     leave | uninstall | remove) node_leave "${1:-}" ;;
     update) note "Updates come from the hub: run 'fatllm update' there."
       note "It updates every connected server at once." ;;
@@ -629,7 +630,7 @@ case "${cmd:-key}" in
     show_log "$n" "$on" ;;
   servers | server)
     case "${1:-list}" in
-      list | ls) ui_head "SERVERS"; print_servers; echo ;;
+      list | ls) ui_head "SERVERS"; print_servers || true; echo ;;
       add) shift; add_server "$@" ;;
       remove | rm) shift; remove_server "$@" ;;
       *) die "usage: fatllm servers [add NAME | remove NAME]" ;;
@@ -639,10 +640,12 @@ case "${cmd:-key}" in
   keys)
     case "${1:-list}" in
       list | ls) show_keys ;;
-      add) [ -n "${2:-}" ] || die "usage: fatllm keys add NAME [7d]"
-        adm add "$2" ${3:+"$3"} >/dev/null || exit 1
-        ok "Key '$2' made (remove it any time)."
-        show_key "$2" ;;
+      add) shift
+        [ -n "${1:-}" ] || die "usage: fatllm keys add NAME [7d] [--read-only]"
+        adm add "$@" >/dev/null || exit 1
+        kname=""; for x in "$@"; do case "$x" in --read-only | --ro) ;; *) [ -z "$kname" ] && kname="$x" ;; esac; done
+        ok "Key '$kname' made (remove it any time)."
+        show_key "$kname" ;;
       show) show_key "${2:-}" ;;
       remove | rm) [ -n "${2:-}" ] || die "usage: fatllm keys remove NAME"
         adm remove "$2" >/dev/null || exit 1
@@ -665,7 +668,7 @@ case "${cmd:-key}" in
     note "Servers reconnect when it's back on." ;;
   on | start)
     # shellcheck disable=SC2046
-    systemctl enable --now $(units) >/dev/null 2>&1
+    systemctl enable --now $(units) >/dev/null 2>&1 || die "could not start the service; see: journalctl -u fatllm -n 30"
     for _ in $(seq 1 20); do api GET /info >/dev/null 2>&1 && break; ui_wait "Starting" 1; done
     ui_spin_end
     ok "FATLLM is on."

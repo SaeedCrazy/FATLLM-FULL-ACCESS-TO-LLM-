@@ -360,7 +360,10 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
     <div class="term-head">
       <h2 class="sec" style="margin:4px 2px">ترمینال</h2>
       <span class="pill acc" id="t-on"></span>
-      <button class="ibtn" id="t-clear" aria-label="پاک کردن صفحه" style="margin-inline-start:auto"></button>
+      <label class="row" for="t-all" style="margin-inline-start:auto;cursor:pointer;gap:6px;font-size:13px">
+        <input type="checkbox" id="t-all" style="width:18px;height:18px;accent-color:var(--acc)"><span>همه سرورها</span>
+      </label>
+      <button class="ibtn" id="t-clear" aria-label="پاک کردن صفحه"></button>
     </div>
     <div class="term" id="t-out" role="log" aria-live="polite"><div class="dim">دستور را پایین بنویس و «اجرا» را بزن. هر دستور با دسترسی root اجرا می‌شود.</div></div>
     <div class="cmdbox">
@@ -943,8 +946,10 @@ async function loadStats() {
   const name = curServer() ? curServer().name : "";
   $("#h-name").textContent = name || "…";
   let s;
-  try { s = await apiJSON(withOn("/stats")); }
-  catch (e) {
+  try {
+    s = await apiJSON(withOn("/stats"));
+    if (!s || typeof s !== "object") throw new Error("پاسخ نامعتبر از سرور");
+  } catch (e) {
     dial($("#r-cpu"), null, "پردازنده", ""); dial($("#r-mem"), null, "حافظه", ""); dial($("#r-disk"), null, "دیسک", "");
     $("#minis").replaceChildren(h("div", { class: "note warn small", style: "grid-column:1/-1", text: e.message }));
     return;
@@ -1036,14 +1041,9 @@ async function steady(fn, tries = 6) {
     }
   }
 }
-async function runCmd(cmd) {
-  cmd = (cmd || "").trim();
-  if (!cmd || busy) return;
-  const s = curServer();
-  const on = isHub(CUR) ? "" : CUR;
-  setRunning(true);
-  termAppend(h("div", { class: "p" }, h("span", { class: "on", text: (s ? s.name : "") + " " }), "# " + cmd));
-  pushHist(cmd);
+// Run one command on one server (on="" = hub), streaming into the terminal. Returns the exit code.
+async function runOne(cmd, on, name) {
+  termAppend(h("div", { class: "p" }, h("span", { class: "on", text: (name || HUB || "") + " " }), "# " + cmd));
   const block = h("span"); termAppend(block);
   const add = (t) => { if (t) { block.append(stripAnsi(t)); out.scrollTop = out.scrollHeight; } };
   const id = rid();
@@ -1056,17 +1056,36 @@ async function runCmd(cmd) {
       j = await steady(() => apiJSON(withOn("/job/" + id + "?json=1&wait=8&offset=" + off, on)));
       add(j.output); off = j.next_offset;
     }
-    if (j.done === null) termAppend(h("div", { class: "dim", text: "\n(وضعیت پایان معلوم نیست: سرویس در این فاصله ری‌استارت شد)\n" }));
-    else {
-      const ok = j.exit_code === 0;
-      termAppend(h("div", { class: ok ? "e0" : "e1",
-        text: (block.textContent && !block.textContent.endsWith("\n") ? "\n" : "") +
-          (ok ? "✓ " : "✗ ") + "exit " + j.exit_code + (j.killed ? " (stopped)" : "") + " · " + j.seconds + "s\n" }));
-    }
+    if (j.done === null) { termAppend(h("div", { class: "dim", text: "\n(وضعیت پایان معلوم نیست: سرویس ری‌استارت شد)\n" })); return 2; }
+    const ok = j.exit_code === 0;
+    termAppend(h("div", { class: ok ? "e0" : "e1",
+      text: (block.textContent && !block.textContent.endsWith("\n") ? "\n" : "") +
+        (ok ? "✓ " : "✗ ") + "exit " + j.exit_code + (j.killed ? " (stopped)" : "") + " · " + j.seconds + "s\n" }));
+    return j.exit_code || 0;
   } catch (e) {
-    termAppend(h("div", { class: "e1", text: "\n✗ " + (e.message || "اتصال قطع شد") + "\n" }));
+    termAppend(h("div", { class: "e1", text: "\n✗ " + (name ? name + ": " : "") + (e.message || "اتصال قطع شد") + "\n" }));
+    return 2;
   } finally {
-    curJob = null; setRunning(false);
+    curJob = null;
+  }
+}
+async function runCmd(cmd) {
+  cmd = (cmd || "").trim();
+  if (!cmd || busy) return;
+  const fleet = $("#t-all").checked;
+  setRunning(true);
+  pushHist(cmd);
+  try {
+    if (fleet) {
+      const online = SERVERS.filter((x) => x.self || x.online);
+      if (!online.length) { termAppend(h("div", { class: "e1", text: "\n✗ هیچ سروری آنلاین نیست\n" })); return; }
+      for (const x of online) await runOne(cmd, x.self ? "" : x.name, x.name);
+    } else {
+      const s = curServer();
+      await runOne(cmd, isHub(CUR) ? "" : CUR, s ? s.name : "");
+    }
+  } finally {
+    setRunning(false);
     if (view === "home") loadStats();
   }
 }
@@ -1150,8 +1169,17 @@ function viewFile(path, size) {
       acts.append(dl, cl); return;
     }
     let buf;
-    try { const r = await api(withOn("/file?path=" + enc(path))); if (!r.ok) throw new Error(await r.text()); buf = new Uint8Array(await r.arrayBuffer()); }
-    catch (e) { body.replaceChildren(h("div", { class: "note bad", text: "خوانده نشد: " + (e.message || "") })); acts.append(cl); return; }
+    try {
+      const r = await api(withOn("/file?path=" + enc(path)));
+      if (!r.ok) throw new Error(await r.text());
+      const len = Number(r.headers.get("content-length") || 0);   // guard even when size is unknown (typed path)
+      if (len > 2 * 1024 * 1024) {
+        try { r.body && r.body.cancel(); } catch (e2) { /* ignore */ }
+        body.replaceChildren(h("div", { class: "note", text: "این فایل بزرگ است (" + bytes(len) + ")؛ برای دیدنش دانلودش کن." }));
+        acts.append(dl, cl); return;
+      }
+      buf = new Uint8Array(await r.arrayBuffer());
+    } catch (e) { body.replaceChildren(h("div", { class: "note bad", text: "خوانده نشد: " + (e.message || "") })); acts.append(cl); return; }
     if (buf.subarray(0, 8192).includes(0)) {
       body.replaceChildren(h("div", { class: "note", text: "فایل باینری است (" + bytes(buf.length) + ")." }));
       acts.append(dl, cl); return;
@@ -1188,25 +1216,29 @@ const CAT = { run: "run", kill: "run", read: "file", write: "file", expire: "sec
   "key-add": "sec", "key-remove": "sec", "server-add": "sec", "server-remove": "sec", "server-online": "sec",
   "server-left": "sec", "join-download": "sec", update: "sec", "hub-moved": "sec", uninstall: "sec" };
 async function loadActivity() {
-  const on = $("#a-server").value;
+  const on = $("#a-server").value;   // the activity dropdown's server (default: all / hub)
+  aData = { on };
   try {
+    const jobsOn = on || "";         // jobs are per-server; with "all servers" selected, show the hub's
     const [a, j] = await Promise.all([apiJSON("/audit?n=500" + (on ? "&on=" + enc(on) : "")),
-      apiJSON(withOn("/jobs?json=1")).catch(() => ({ jobs: [] }))]);
-    aData = { audit: a.entries, jobs: j.jobs || [] };
-  } catch (e) { aData = { audit: [], jobs: [], error: e.message }; }
+      apiJSON(withOn("/jobs?json=1", jobsOn)).catch(() => ({ jobs: [] }))]);
+    aData = { on, jobsOn, audit: a.entries, jobs: j.jobs || [] };
+  } catch (e) { aData = { on, jobsOn: on || "", audit: [], jobs: [], error: e.message }; }
   renderActivity();
 }
 function who(k) { return !k ? "" : k === "@server" ? "از ترمینال سرور" : k.startsWith("hub:") ? "" : "کلید " + k; }
 function renderActivity() {
   if (!aData) return;
+  const jobsOn = aData.jobsOn || "";
+  const jobsName = jobsOn || HUB || "";
   const run = $("#a-running"); run.innerHTML = "";
-  const active = aData.jobs.filter((j) => !j.done);
+  const active = (aData.jobs || []).filter((j) => !j.done);
   if (active.length) {
-    run.append(h("h2", { class: "sec" }, h("span", { class: "eyebrow", text: "RUNNING" }), "در حال اجرا روی " + (curServer() ? curServer().name : "")));
+    run.append(h("h2", { class: "sec" }, h("span", { class: "eyebrow", text: "RUNNING" }), "در حال اجرا روی " + jobsName));
     const ul = h("ul", { class: "list card" });
     for (const j of active) {
       const stop = h("button", { class: "btn danger sm", onclick: async () => {
-        try { await post(withOn("/job/" + j.id + "/kill?json=1")); toast("متوقف شد"); } catch (e) { toast(e.message); }
+        try { await post(withOn("/job/" + j.id + "/kill?json=1", jobsOn)); toast("متوقف شد"); } catch (e) { toast(e.message); }
         setTimeout(loadActivity, 600); } });
       btnLabel(stop, "stop", "توقف");
       ul.append(h("li", { class: "item" }, h("div", { class: "ico run" }, h("span", { class: "spin" })),
@@ -1214,11 +1246,12 @@ function renderActivity() {
     }
     run.append(ul);
   }
+  const audit = aData.audit || [];
   const exits = {};
-  for (const e of aData.audit) if (e.a === "done") exits[e.job] = e.exit;
+  for (const e of audit) if (e.a === "done") exits[e.job] = e.exit;
   const list = $("#a-list"); list.innerHTML = "";
   if (aData.error) { list.append(h("li", { class: "empty", text: aData.error })); return; }
-  const items = aData.audit.filter((e) => e.a !== "done" && (aFilter === "all" || (CAT[e.a] || "sec") === aFilter));
+  const items = audit.filter((e) => e.a !== "done" && (aFilter === "all" || (CAT[e.a] || "sec") === aFilter));
   if (!items.length) { list.append(h("li", { class: "empty" }, h("span", { icon: "activity" }), "هنوز چیزی ثبت نشده")); return; }
   for (const e of items.slice(0, 250)) {
     const t = Date.parse(e.t);
@@ -1281,6 +1314,7 @@ renderKey();
 async function renderSettings() {
   if (!STATS0) { try { STATS0 = await apiJSON("/stats"); } catch (e) { return; } }
   const S = STATS0;
+  if (!S || typeof S !== "object") { STATS0 = null; return; }
   $("#s-direct-note").hidden = S.mode === "cert";
   $("#s-mcp-li").hidden = S.mode !== "cert";
   const exp = $("#s-exp");
@@ -1305,6 +1339,7 @@ async function loadKeys() {
     const li = h("li", { class: "item tap", tabindex: "0", role: "button", "aria-label": "کلید " + k.name },
       h("div", { class: "ico " + (expired ? "sec" : "run"), icon: "key" }),
       h("div", { class: "grow" }, h("div", { class: "row", style: "gap:8px" }, h("span", { class: "t ltr", text: k.name }),
+        k.ro ? h("span", { class: "pill", text: "فقط‌خواندنی" }) : null,
         k.current ? h("span", { class: "pill acc", text: "همین پنل" }) : null), h("div", { class: "m", text: m.join(" · ") })));
     const act = () => keySheet(k);
     li.onclick = act; li.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); act(); } };
@@ -1322,8 +1357,10 @@ function showNewKey(title, text, key, after) {
 }
 function keySheet(k) {
   sheet((box, close) => {
-    box.append(h("h3", { class: "ltr", style: "text-align:right", text: k.name }),
-      h("p", { text: k.current ? "همین پنل با این کلید باز شده." : "هر کلید دسترسی کامل دارد. حذفش همان لحظه دسترسی‌اش را قطع می‌کند." }));
+    box.append(h("div", { class: "row", style: "gap:8px" }, h("h3", { class: "ltr", style: "text-align:right;margin:0", text: k.name }),
+        k.ro ? h("span", { class: "pill", text: "فقط‌خواندنی" }) : null),
+      h("p", { text: k.ro ? "این کلید فقط می‌خواند؛ نمی‌تواند دستور اجرا یا فایل عوض کند."
+        : (k.current ? "همین پنل با این کلید باز شده." : "این کلید دسترسی کامل دارد. حذفش همان لحظه دسترسی‌اش را قطع می‌کند.") }));
     const acts = h("div", { class: "acts" });
     const show = h("button", { class: "btn" }); btnLabel(show, "eye", "نمایش و کپی");
     show.onclick = async () => {
@@ -1362,16 +1399,20 @@ $("#k-add").onclick = () => sheet((box, close) => {
     b.onclick = () => { exp = v; $$("button", seg).forEach((x) => x.setAttribute("aria-pressed", String(x === b))); };
     seg.append(b);
   }
+  const roChk = h("input", { type: "checkbox", id: "nk-ro", style: "width:20px;height:20px;accent-color:var(--acc)" });
   const mk = h("button", { class: "btn pri block" }); btnLabel(mk, "key", "ساختن کلید");
   box.append(h("label", { class: "lbl", for: "nk-name", text: "اسم کلید" }), inp,
     h("div", { class: "help", text: "حروف انگلیسی، عدد، - و _" }), err,
-    h("label", { class: "lbl", text: "انقضا" }), seg, h("div", { class: "acts" }, mk));
+    h("label", { class: "lbl", text: "انقضا" }), seg,
+    h("label", { class: "row", for: "nk-ro", style: "min-height:44px;cursor:pointer;margin-top:10px" }, roChk,
+      h("span", {}, h("b", { text: "فقط‌خواندنی" }), h("div", { class: "help", style: "margin:0", text: "فقط ببیند و بخواند؛ دستور اجرا نکند و فایل عوض نکند." }))),
+    h("div", { class: "acts" }, mk));
   const make = async () => {
     const name = inp.value.trim(); err.textContent = "";
     if (!NAME_RE.test(name)) { err.textContent = "اسم فقط حروف انگلیسی، عدد، - و _ باشد."; inp.focus(); return; }
     mk.disabled = true;
     try {
-      const r = await post("/admin/keys", { name });
+      const r = await post("/admin/keys", { name, ro: roChk.checked });
       if (exp !== "never") await post("/admin/expire", { name, in: exp });
       close(); showNewKey("کلید «" + name + "» آماده است", "این را به همان ایجنت بده.", r.key, loadKeys);
     } catch (e) { err.textContent = e.message; mk.disabled = false; }

@@ -451,6 +451,29 @@ class HubTest(unittest.TestCase):
         for n in ("w-def", "w-long", "w-never"):
             self.c.json("/admin/servers/remove", {"name": n})
 
+    def test_read_only_key(self):
+        _, r = self.c.json("/admin/keys", {"name": "ro1", "ro": True})
+        self.assertTrue(r["ro"])
+        ro = r["key"]                                   # full key URL for the read-only key
+        rc = Client(ro)                                 # same scheme (http), no cert needed
+        self.assertEqual(rc.call("/info")[0], 200)                 # read: ok
+        self.assertEqual(rc.call("/stats")[0], 200)
+        self.assertIn(b"NAME", rc.call("/servers")[2])
+        c, _, b = rc.call("/run", b"echo nope", "POST")           # run: blocked
+        self.assertEqual(c, 403)
+        self.assertIn(b"read-only", b)
+        self.assertEqual(rc.call("/file?path=/etc/hostname")[0], 200)   # file read: ok
+        self.assertEqual(rc.call("/file?path=/tmp/ro.txt", b"x", "PUT")[0], 403)  # file write: blocked
+        self.assertEqual(rc.call("/admin/rotate", b"{}", "POST")[0], 403)         # admin: blocked
+        # MCP: read tools ok, mutating tools refused
+        _, _, body = rc.mcp("tools/call", {"name": "list_servers", "arguments": {}}, 1)
+        self.assertNotIn("isError\": true", body.decode())
+        _, _, body = rc.mcp("tools/call", {"name": "run_command", "arguments": {"command": "echo x"}}, 2)
+        self.assertIn("read-only", body.decode())
+        view = [k for k in self.c.json("/admin/keys", method="GET")[1]["keys"] if k["name"] == "ro1"][0]
+        self.assertTrue(view["ro"])
+        self.assertEqual(self.c.json("/admin/keys/remove", {"name": "ro1"})[0], 200)
+
     def test_off_without_cli(self):
         if shutil.which("fatllm") or os.path.exists("/usr/local/bin/fatllm"):
             self.skipTest("a real fatllm command is installed here")
@@ -498,6 +521,10 @@ class HubTest(unittest.TestCase):
             self.assertIn(b"main", p.stdout)
             p = subprocess.run([SRV, "--on", "nope", "true"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             self.assertEqual(p.returncode, 2)
+            p = subprocess.run([SRV, "--all", "echo FLEETMARK"], env=env, stdout=subprocess.PIPE, timeout=60)
+            self.assertIn(b"===== main =====", p.stdout)   # fleet header for the hub
+            self.assertIn(b"FLEETMARK", p.stdout)
+            self.assertEqual(p.returncode, 0)
             for pasted in (self.base + "/mcp", "FATLLM key: %s\n" % self.base, self.base + "/panel"):
                 p = subprocess.run([SRV, "key", pasted], env=dict(env, FATLLM_KEY=""), stdout=subprocess.PIPE)
                 self.assertEqual(p.returncode, 0)
@@ -602,6 +629,31 @@ class NodeTest(unittest.TestCase):
         finally:
             shutil.rmtree(home, ignore_errors=True)
             self.c.json("/admin/servers/remove", {"name": "linetest"})
+
+    def test_node_symlink_upload(self):
+        # bug fix: a remote upload (part/commit) to a symlink path must land on the real target
+        real = os.path.join(self.tmp, "real-target.txt")
+        link = os.path.join(self.tmp, "a-link.txt")
+        self.c.call("/run?on=iran", ("touch %s; ln -sf %s %s" % (real, real, link)).encode(), "POST")
+        code, _, body = self.c.call("/file?on=iran&path=" + urllib.request.quote(link), b"through the link", "PUT")
+        self.assertEqual(code, 200, body)
+        with open(real) as f:
+            self.assertEqual(f.read(), "through the link")   # not a broken ".part" next to the link
+        self.assertFalse([n for n in os.listdir(self.tmp) if n.endswith(".part")])
+
+    def test_srv_all_fleet(self):
+        home = tempfile.mkdtemp()
+        env = dict(os.environ, HOME=home, NO_PROXY="*", no_proxy="*", FATLLM_KEY="")
+        try:
+            self.assertEqual(subprocess.run([SRV, "key", self.base], env=env, stdout=subprocess.PIPE).returncode, 0)
+            p = subprocess.run([SRV, "--all", "echo HI-$(hostname)"], env=env, stdout=subprocess.PIPE, timeout=90)
+            out = p.stdout.decode()
+            self.assertIn("===== main =====", out)
+            self.assertIn("===== iran =====", out)      # ran on the hub and the node
+            self.assertEqual(out.count("HI-"), 2)
+            self.assertEqual(p.returncode, 0)
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
 
     def test_run_on_node(self):
         code, h, body = self.c.call("/run?on=iran", b"echo on-node; exit 5", "POST")

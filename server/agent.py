@@ -364,11 +364,17 @@ _PIN = {}
 
 
 def cert_pin(path):
-    """sha256 pin of a certificate's public key, as curl's --pinnedpubkey wants it."""
+    """sha256 pin of a certificate's public key, as curl's --pinnedpubkey wants it.
+    Cached by the file's mtime, so a rotated certificate is re-pinned without a restart."""
     if not path or not os.path.exists(path):
         return ""
-    if path in _PIN:
-        return _PIN[path]
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        mtime = 0
+    cached = _PIN.get(path)
+    if cached and cached[0] == mtime:
+        return cached[1]
     try:
         pub = subprocess.run(["openssl", "x509", "-in", path, "-pubkey", "-noout"],
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
@@ -377,7 +383,7 @@ def cert_pin(path):
         pin = "sha256//" + base64.b64encode(hashlib.sha256(der).digest()).decode("ascii")
     except (OSError, subprocess.CalledProcessError):
         pin = ""
-    _PIN[path] = pin
+    _PIN[path] = (mtime, pin)
     return pin
 
 
@@ -826,6 +832,8 @@ def op_write(a, ctx):
     mode = parse_mode(a.get("mode"))
     try:
         if truthy(a.get("part", "")):
+            if os.path.islink(path):     # match op_commit/write_file, so the part lands where commit looks
+                path = os.path.realpath(path)
             target = part_path(path)
             os.makedirs(os.path.dirname(target) or "/", exist_ok=True)
             with open(target, "ab" if truthy(a.get("append", "")) else "wb") as f:
@@ -1186,6 +1194,8 @@ def mcp_call(params, ctx):
 
     server = args.get("server") or None
     try:
+        if ctx.get("ro") and name in ("run_command", "write_file"):
+            raise OpError(403, "this key is read-only (it can look but not change anything)")
         if server and server != NAME and STORE.node(server) is None:
             raise OpError(404, "no server named %s (see list_servers)" % server)
         if name == "list_servers":
@@ -1481,19 +1491,38 @@ class Handler(BaseHTTPRequestHandler):
         return ip
 
     def drain(self):
-        """Read what is left of the request body. Closing a socket with unread data makes TCP send
-        a reset, and the client would see 'connection reset' instead of our answer."""
+        """We are about to close the connection. Read and discard whatever the client has already
+        sent (bounded, with a short timeout) so the close is a clean FIN and the client sees our
+        answer instead of a reset. Works for chunked and over-size bodies, and never blocks on bytes
+        the client has not sent, even after a read was interrupted part way (so no 120s stall)."""
         if getattr(self, "_consumed", True):
             return
         self._consumed = True
-        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        try:
+            has_body = "chunked" in te or int(self.headers.get("Content-Length") or 0) > 0
+        except ValueError:
+            has_body = True
+        if not has_body:      # a GET/HEAD or empty body: nothing to drain, and no 1s wait
             return
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-            if 0 < n <= 4 * 1024 * 1024:
-                self.rfile.read(n)
-        except (OSError, ValueError):
+            self.connection.settimeout(1.0)
+        except OSError:
             pass
+        try:
+            left = 8 * 1024 * 1024
+            while left > 0:
+                chunk = self.rfile.read1(min(left, 65536))
+                if not chunk:
+                    break
+                left -= len(chunk)
+        except (OSError, ValueError, AttributeError):
+            pass
+        finally:
+            try:
+                self.connection.settimeout(Handler.timeout)
+            except OSError:
+                pass
 
     def send(self, code, body, ctype="text/plain; charset=utf-8", headers=None):
         if isinstance(body, str):
@@ -1644,7 +1673,7 @@ class Handler(BaseHTTPRequestHandler):
             if kind == "join":
                 return self.route_join(rec, path, q)
             LAST_USED[rec["name"]] = now()
-            self.ctx = {"ip": ip, "who": rec["name"]}
+            self.ctx = {"ip": ip, "who": rec["name"], "ro": bool(rec.get("ro"))}
             return self.route_key(rec, path, q)
         except OpError as e:
             return self.fail(e)
@@ -1667,6 +1696,12 @@ class Handler(BaseHTTPRequestHandler):
     def route_key(self, key, path, q):
         m = self.command
         get = m in ("GET", "HEAD")
+        if key.get("ro"):   # a read-only key: no run, no write, no kill, no admin changes
+            mutating = ((path == "/run" and m == "POST") or (path == "/file" and m in ("PUT", "POST"))
+                        or re.match(r"^/job/[0-9a-f]{8,32}/kill/?$", path)
+                        or (path.startswith("/admin/") and m == "POST"))
+            if mutating:
+                raise OpError(403, "this key is read-only (it can look but not change anything)")
         if path in ("/", "/guide") and get:
             return self.send(200, guide(self.base()))
         if path in ("/panel", "/panel/") and get:
@@ -1892,7 +1927,8 @@ class Handler(BaseHTTPRequestHandler):
     # --- admin (panel and the fatllm command)
     def keys_view(self, current):
         return [{"name": k["name"], "created": k.get("created"), "expires": k.get("expires", 0),
-                 "last_used": LAST_USED.get(k["name"]), "current": k["name"] == current["name"]}
+                 "ro": bool(k.get("ro")), "last_used": LAST_USED.get(k["name"]),
+                 "current": k["name"] == current["name"]}
                 for k in STORE.data()["keys"]]
 
     def route_admin(self, key, path):
@@ -1928,16 +1964,17 @@ class Handler(BaseHTTPRequestHandler):
             if not NAME_RE.match(name):
                 raise OpError(400, "a key name uses letters, digits, - and _ (up to 32)")
             token = new_token("fat_")
+            ro = truthy(body.get("ro", ""))
 
             def upd(d):
                 if any(k["name"] == name for k in d["keys"]):
                     return False
-                d["keys"].append({"name": name, "token": token, "created": now(), "expires": 0})
+                d["keys"].append({"name": name, "token": token, "created": now(), "expires": 0, "ro": ro})
                 return True
             if not STORE.modify(upd):
                 raise OpError(409, "a key named %s already exists" % name)
-            audit({"a": "key-add", "key": who, "ip": ip, "name": name})
-            return self.send_json(200, {"name": name, "key": self.root() + "/" + token})
+            audit({"a": "key-add", "key": who, "ip": ip, "name": name, "detail": "read-only" if ro else ""})
+            return self.send_json(200, {"name": name, "ro": ro, "key": self.root() + "/" + token})
         if path == "/admin/keys/show":
             k = STORE.key(str(body.get("name") or ""))
             if not k:
@@ -2050,8 +2087,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/node/poll" and self.command == "POST":
             body = self.read_json(1 << 20)
             lk = link_for(name)
-            first_contact = not lk.last_seen
             with lk.cond:
+                first_contact = not lk.last_seen   # tested and set atomically, so two first polls don't both fire
                 lk.polling += 1
                 lk.last_seen = time.time()
                 if isinstance(body.get("info"), dict):
@@ -2449,19 +2486,21 @@ def admin(argv):
             raise OpError(404, "no key named %s (fatllm keys lists them)" % name)
         print(key_url(k["token"]))
     elif cmd == "keys":
-        print(json.dumps([{"name": k["name"], "created": k.get("created"), "expires": k.get("expires", 0)}
-                          for k in STORE.data()["keys"]]))
+        print(json.dumps([{"name": k["name"], "created": k.get("created"), "expires": k.get("expires", 0),
+                           "ro": bool(k.get("ro"))} for k in STORE.data()["keys"]]))
     elif cmd == "add":
-        name = a[0] if a else ""
+        rest = [x for x in a if x not in ("--read-only", "--ro")]
+        ro = len(rest) != len(a)
+        name = rest[0] if rest else ""
         if not NAME_RE.match(name):
             raise OpError(400, "a key name uses letters, digits, - and _ (up to 32)")
-        exp = parse_duration(a[1]) if len(a) > 1 else 0
+        exp = parse_duration(rest[1]) if len(rest) > 1 else 0
         token = new_token("fat_")
 
         def upd(d):
             if any(k["name"] == name for k in d["keys"]):
                 return False
-            d["keys"].append({"name": name, "token": token, "created": now(), "expires": exp})
+            d["keys"].append({"name": name, "token": token, "created": now(), "expires": exp, "ro": ro})
             return True
         if not STORE.modify(upd):
             raise OpError(409, "a key named %s already exists" % name)
