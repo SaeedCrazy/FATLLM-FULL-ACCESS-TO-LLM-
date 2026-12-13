@@ -59,7 +59,7 @@ class InstallTest(unittest.TestCase):
             script = f.read()
         sb = self.sb
         for path in ("/opt/fatllm", "/etc/fatllm", "/var/lib/fatllm", "/var/log/fatllm", "/etc/systemd/system",
-                     "/usr/local/bin/fatllm"):
+                     "/usr/local/bin/fatllm", "/etc/caddy"):
             script = script.replace(path, sb + path)
         script = script.replace("/run/systemd/system", sb + "/systemd-run")
         # this machine stands in for the server: its "public" address is 127.0.0.1, and it is root
@@ -69,7 +69,7 @@ class InstallTest(unittest.TestCase):
         script = re.sub(r"(?m)^fatllm key$", 'FATLLM_CONF="$CONF" FATLLM_APP="$APP" %s/usr/local/bin/fatllm key' % sb,
                         script)
         left = re.findall(r"(?<!%s)(?:/opt/fatllm|/etc/fatllm|/var/lib/fatllm|/var/log/fatllm|/etc/systemd/system|"
-                          r"/usr/local/bin/fatllm|/run/systemd/system)" % re.escape(sb), script)
+                          r"/usr/local/bin/fatllm|/run/systemd/system|/etc/caddy)" % re.escape(sb), script)
         self.assertEqual(left, [], "the installer copy still names a system path")
         self.installer = os.path.join(sb, "install.sh")
         with open(self.installer, "w") as f:
@@ -123,6 +123,51 @@ class InstallTest(unittest.TestCase):
         self.assertIn("Kept the certificate", out)
         self.assertEqual(self.key_line(out), key)
         self.assertTrue(self.key_works(key))
+
+    def hamrah_caddy(self, validate_rc=0):
+        """An existing Caddy laid out like Hamrah's: its Caddyfile imports a folder of site files."""
+        cdir = os.path.join(self.sb, "etc", "caddy")
+        os.makedirs(os.path.join(cdir, "hamrah.d"))
+        with open(os.path.join(cdir, "Caddyfile"), "w") as f:
+            f.write("# Hamrah: written by `hamrah apply`\nimport %s/hamrah.d/*.caddy\nexample.test {\n\trespond hi\n}\n" % cdir)
+        fake = os.path.join(self.sb, "bin", "caddy")   # validate / reload / version, nothing else
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\ncase \"$1\" in validate) exit %d ;; esac\nexit 0\n" % validate_rc)
+        os.chmod(fake, 0o755)
+        self.env.update(FATLLM_CADDY=fake, FATLLM_NAME_TEST="1", FATLLM_NAME_WAIT="1")
+        return os.path.join(cdir, "hamrah.d", "fatllm.caddy")
+
+    def test_by_name_through_an_existing_caddy(self):
+        site = self.hamrah_caddy()
+        port = free_port()
+        rc, out = self.install("--port", str(port))
+        self.assertEqual(rc, 0, out)
+        with open(site) as f:
+            text = f.read()
+        self.assertTrue(text.startswith("# FATLLM: written by install.sh"))
+        self.assertIn("fat.127-0-0-1.sslip.io {", text)
+        self.assertIn("reverse_proxy https://127.0.0.1:%d {" % port, text)
+        with open(self.conf) as f:
+            self.assertIn("FATLLM_NAME_URL=https://fat.127-0-0-1.sslip.io", f.read())
+        self.assertRegex(out, r"FATLLM key: https://fat\.127-0-0-1\.sslip\.io/fat_")   # the agent key is by name
+        self.assertIn("FROM IRAN", out)                                                    # the plain one still shown
+        self.assertTrue(self.key_works("https://127.0.0.1:%d/%s" % (port, self.key_line(out).rsplit("/", 1)[1])))
+        rc, out = self.install("--no-name")                     # and it goes away cleanly
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(os.path.exists(site))
+        with open(self.conf) as f:
+            conf = f.read()
+        self.assertIn("FATLLM_NAME_URL=\n", conf)
+        self.assertIn("FATLLM_BYNAME=off", conf)
+
+    def test_by_name_refused_by_caddy_changes_nothing(self):
+        site = self.hamrah_caddy(validate_rc=1)
+        rc, out = self.install("--port", str(free_port()))
+        self.assertEqual(rc, 0, out)                            # the install itself still succeeds
+        self.assertFalse(os.path.exists(site))
+        self.assertIn("Caddy refused the by-name site", out)
+        with open(self.conf) as f:
+            self.assertIn("FATLLM_NAME_URL=\n", f.read())
 
     def test_upgrade_from_version_1(self):
         port = free_port()

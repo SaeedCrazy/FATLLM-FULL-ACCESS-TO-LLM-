@@ -1295,17 +1295,20 @@ function renderActivity() {
 
 /* ------------------------------------------------------------------ settings */
 let keyShown = false;
-const masked = () => KEY.replace(/(fat_.{4}).+$/, "$1••••••••••••");
+// The key to hand to an agent: by name on 443 when the hub has one (cloud agents reach only that),
+// else the address this panel was opened with.
+let AGENT_KEY = KEY;
+const masked = () => AGENT_KEY.replace(/(fat_.{4}).+$/, "$1••••••••••••");
 function renderKey() {
-  $("#s-key").textContent = keyShown ? KEY : masked();
+  $("#s-key").textContent = keyShown ? AGENT_KEY : masked();
+  $("#s-mcp").textContent = AGENT_KEY.replace(/(fat_.{4}).+$/, "$1…") + "/mcp";
   ico($("#s-key-eye"), keyShown ? "eyeoff" : "eye");
   $("#s-key-eye").setAttribute("aria-label", keyShown ? "پنهان کردن کلید" : "نمایش کلید");
 }
 $("#s-key-eye").onclick = () => { keyShown = !keyShown; renderKey(); };
-ico($("#s-key-copy"), "copy"); $("#s-key-copy").onclick = () => copy(KEY, "کلید");
-$("#s-mcp").textContent = KEY.replace(/(fat_.{4}).+$/, "$1…") + "/mcp";
+ico($("#s-key-copy"), "copy"); $("#s-key-copy").onclick = () => copy(AGENT_KEY, "کلید");
 btnLabel($("#s-msg-copy"), "copy", "کپی پیام آماده برای ایجنت");
-$("#s-msg-copy").onclick = () => copy("FATLLM key: " + KEY, "پیام آماده");
+$("#s-msg-copy").onclick = () => copy("FATLLM key: " + AGENT_KEY, "پیام آماده");
 btnLabel($("#s-rotate"), "key", "کلید تازه");
 btnLabel($("#s-off"), "power", "خاموش کردن دسترسی");
 btnLabel($("#k-add"), "plus", "کلید تازه");
@@ -1315,8 +1318,11 @@ async function renderSettings() {
   if (!STATS0) { try { STATS0 = await apiJSON("/stats"); } catch (e) { return; } }
   const S = STATS0;
   if (!S || typeof S !== "object") { STATS0 = null; return; }
-  $("#s-direct-note").hidden = S.mode === "cert";
-  $("#s-mcp-li").hidden = S.mode !== "cert";
+  const named = /^https:\/\/[A-Za-z0-9.-]+(:\d+)?$/.test(S.name_url || "");
+  AGENT_KEY = named ? S.name_url + BASE : KEY;
+  renderKey();
+  $("#s-direct-note").hidden = S.mode === "cert" || named;   // a public certificate: no browser warning
+  $("#s-mcp-li").hidden = S.mode !== "cert" && !named;
   const exp = $("#s-exp");
   if (S.expires) { exp.className = "pill warn"; exp.textContent = until(S.expires * 1000); exp.title = when(S.expires * 1000); }
   else { exp.className = "pill ok"; exp.textContent = "بدون انقضا"; exp.title = ""; }

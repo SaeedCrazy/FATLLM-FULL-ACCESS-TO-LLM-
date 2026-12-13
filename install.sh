@@ -15,6 +15,10 @@
 #   --email ADDR      e-mail for the Let's Encrypt account (optional)
 #   --expire T        the main key stops working after T (30m, 12h, 7d)
 #   --new-key         make a new main key even if one exists
+#   --name            also serve it by name on 443 (https://fat.<ip>.sslip.io) with its own Caddy when
+#                     80/443 are free; by default only an existing Caddy with an import folder (Hamrah's
+#                     /etc/caddy/hamrah.d) is used. Cloud AI agents reach only https://<name>:443.
+#   --no-name         remove the by-name address
 #   --local           use the files next to this script instead of downloading (development)
 # Running it again repairs/updates the install and keeps the keys, the port and the servers.
 # Fully automatic: it never asks anything (only sudo may ask for your password).
@@ -49,7 +53,7 @@ if [ "$(id -u)" != 0 ]; then
 fi
 
 # ------------------------------------------------------------------ options
-PORT="" WANT_CERT=0 DOMAIN="" EMAIL="" EXPIRE="" NEW_KEY=0 LOCAL=0
+PORT="" WANT_CERT=0 DOMAIN="" EMAIL="" EXPIRE="" NEW_KEY=0 LOCAL=0 BYNAME_ARG=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --port) PORT="${2:-}"; shift 2 ;;
@@ -59,6 +63,8 @@ while [ $# -gt 0 ]; do
     --email) EMAIL="${2:-}"; shift 2 ;;
     --expire) EXPIRE="${2:-}"; shift 2 ;;
     --new-key) NEW_KEY=1; shift ;;
+    --name) BYNAME_ARG=on; shift ;;
+    --no-name) BYNAME_ARG=off; shift ;;
     --update) shift ;;            # re-running is always an update
     --tunnel) die "the Cloudflare tunnel mode was removed (it was unstable). A server that can't be reached from outside joins a hub instead: run 'fatllm add-server NAME' on the hub." ;;
     --local) LOCAL=1; shift ;;
@@ -155,6 +161,8 @@ old() { [ -f "$CONF" ] || return 0; sed -n "s/^$1=//p" "$CONF" | tail -n 1; }
 OLD_MODE="$(old FATLLM_MODE)" OLD_HOST="$(old FATLLM_HOST)" OLD_PORT="$(old FATLLM_PORT)"
 OLD_LOCAL="$(old FATLLM_LOCAL_PORT)" OLD_URL="$(old FATLLM_PUBLIC_URL)" OLD_EMAIL="$(old FATLLM_EMAIL)"
 OLD_TOKEN="$(old FATLLM_TOKEN)" OLD_EXPIRES="$(old FATLLM_EXPIRES)" HUB_NAME="$(old FATLLM_NAME)"
+OLD_NAME_URL="$(old FATLLM_NAME_URL)"
+BYNAME="${BYNAME_ARG:-$(old FATLLM_BYNAME)}"; BYNAME="${BYNAME:-auto}"   # auto | on | off
 case "$OLD_MODE" in caddy) OLD_MODE=cert ;; tunnel) OLD_MODE=""; OLD_PORT=""; OLD_URL="" ;; esac
 HUB_NAME="${HUB_NAME:-main}"
 [ -n "$EMAIL" ] || EMAIL="$OLD_EMAIL"
@@ -271,6 +279,7 @@ FATLLM_LOCAL_PORT=$5
 FATLLM_TLS_CERT=$6
 FATLLM_TLS_KEY=$7
 FATLLM_EMAIL=$EMAIL
+FATLLM_BYNAME=$BYNAME
 FATLLM_KEYS=$KEYS
 FATLLM_STATE_DIR=$STATE
 FATLLM_LOG_DIR=$LOGS
@@ -476,6 +485,111 @@ EOF
   return 1
 }
 
+# ------------------------------------------------------------------ by name on 443
+# AI agents that run in the cloud (Claude Code on the web, claude.ai) reach only https://<name>:443:
+# their network refuses bare IP addresses and other ports. So the agent also answers by name on 443,
+# through a Caddy in front of it, with a public certificate. Servers that join keep the plain address.
+CADDY_MAIN=/etc/caddy/Caddyfile
+NAME_MARK="# FATLLM: written by install.sh"
+NAME_URL=""
+set_conf() { if grep -q "^$1=" "$CONF"; then sed -i "s|^$1=.*|$1=$2|" "$CONF"; else echo "$1=$2" >> "$CONF"; fi; }
+system_caddy() {
+  local c
+  for c in "${FATLLM_CADDY:-}" "$(command -v caddy 2>/dev/null || true)" /usr/local/bin/caddy /usr/bin/caddy; do
+    [ -n "$c" ] && [ -x "$c" ] && { echo "$c"; return 0; }
+  done
+  return 1
+}
+name_import_dir() {  # the folder an existing Caddy imports site files from (Hamrah: /etc/caddy/hamrah.d)
+  [ -f "$CADDY_MAIN" ] || return 1
+  local d
+  d="$(sed -n 's#^[[:space:]]*import[[:space:]][[:space:]]*\(/[^[:space:]*]*\)/\*\(\.caddy\)\{0,1\}[[:space:]]*$#\1#p' "$CADDY_MAIN" | head -n 1)"
+  [ -n "$d" ] || return 1
+  echo "$d"
+}
+name_site() {  # host port
+  printf '%s (fatllm name). FATLLM by name on 443; remove with: fatllm name off\n' "$NAME_MARK"
+  printf '%s {\n\theader -Server\n\treverse_proxy https://127.0.0.1:%s {\n' "$1" "$2"
+  printf '\t\ttransport http {\n\t\t\ttls_insecure_skip_verify\n\t\t}\n\t\tflush_interval -1\n\t}\n}\n'
+}
+reload_caddy() {  # the system Caddy, by its unit or by itself
+  local cb
+  cb="$(system_caddy)" || return 1
+  systemctl reload caddy >/dev/null 2>&1 || "$cb" reload --config "$CADDY_MAIN" --adapter caddyfile --force >/dev/null 2>&1
+}
+remove_name() {
+  local dir
+  if dir="$(name_import_dir)" && [ -f "$dir/fatllm.caddy" ] && grep -q "^$NAME_MARK" "$dir/fatllm.caddy"; then
+    rm -f "$dir/fatllm.caddy" "$dir/fatllm.caddy.prev"
+    reload_caddy || true
+    ok "Removed the by-name address from Caddy"
+  fi
+  if [ -f /etc/systemd/system/fatllm-name.service ]; then
+    systemctl disable --now fatllm-name >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/fatllm-name.service "$CONF_DIR/Caddyfile.name"
+    systemctl daemon-reload
+  fi
+}
+own_name_caddy() {  # host: our own Caddy on 80/443, only when nobody else uses them
+  if ! port_free 443 || ! port_free 80; then
+    warn "Ports 80/443 are in use by another program: no by-name address"; return 1
+  fi
+  get_caddy || { warn "could not download Caddy"; return 1; }
+  { printf '{\n\tadmin off\n'; [ -n "$EMAIL" ] && printf '\temail %s\n' "$EMAIL"; printf '}\n\n'; name_site "$1" "$PUB_PORT"; } \
+    > "$CONF_DIR/Caddyfile.name"
+  "$APP/caddy" validate --config "$CONF_DIR/Caddyfile.name" --adapter caddyfile >/dev/null 2>&1 \
+    || { warn "Caddy rejected the by-name config"; return 1; }
+  {
+    printf '[Unit]\nDescription=FATLLM by name on 443 (Caddy)\nAfter=network-online.target fatllm.service\n'
+    printf 'Wants=network-online.target\nStartLimitIntervalSec=0\n\n[Service]\n'
+    printf 'Environment=HOME=%s XDG_DATA_HOME=%s XDG_CONFIG_HOME=%s\n' "$STATE" "$STATE" "$STATE"
+    printf 'ExecStart=%s/caddy run --config %s/Caddyfile.name --adapter caddyfile\n' "$APP" "$CONF_DIR"
+    printf 'Restart=always\nRestartSec=3\nLimitNOFILE=65536\n\n[Install]\nWantedBy=multi-user.target\n'
+  } > /etc/systemd/system/fatllm-name.service
+  systemctl daemon-reload
+  systemctl enable fatllm-name >/dev/null 2>&1 || true
+  systemctl restart fatllm-name || { warn "could not start the by-name Caddy"; return 1; }
+  open_port 443; open_port 80
+}
+setup_name() {
+  local host dir cb f code i wait="${FATLLM_NAME_WAIT:-90}"
+  if [ "$BYNAME" = off ]; then remove_name; return 0; fi
+  if [ -n "${FATLLM_NAME_HOST:-}" ]; then host="$FATLLM_NAME_HOST"
+  elif [ -n "$IP" ] && ! is_private "$IP"; then host="fat.${IP//./-}.sslip.io"
+  elif [ "$IP" = 127.0.0.1 ] && [ -n "${FATLLM_NAME_TEST:-}" ]; then host="fat.127-0-0-1.sslip.io"   # tests
+  else return 0; fi
+  if dir="$(name_import_dir)" && cb="$(system_caddy)"; then
+    # an existing Caddy (Hamrah's) imports site files from $dir: add ours there; its own sites stay
+    f="$dir/fatllm.caddy"
+    if [ -f "$f" ] && ! grep -q "^$NAME_MARK" "$f"; then warn "$f is not ours; left alone"; return 0; fi
+    mkdir -p "$dir"
+    [ -f "$f" ] && cp -a "$f" "$f.prev"
+    name_site "$host" "$PUB_PORT" > "$f.new"; chmod 644 "$f.new"; mv -f "$f.new" "$f"
+    if ! "$cb" validate --config "$CADDY_MAIN" --adapter caddyfile >"$TMP/name-validate.log" 2>&1; then
+      if [ -f "$f.prev" ]; then mv -f "$f.prev" "$f"; else rm -f "$f"; fi
+      warn "Caddy refused the by-name site; nothing changed"
+      return 0
+    fi
+    rm -f "$f.prev"
+    reload_caddy || warn "Caddy did not reload; the by-name address waits for its next restart"
+  elif [ "$BYNAME" = on ]; then
+    own_name_caddy "$host" || return 0
+  else
+    return 0   # auto: no Caddy to share here; `fatllm name on` sets one up
+  fi
+  NAME_URL="https://$host"
+  for i in $(seq 1 "$wait"); do
+    # any answer over a publicly trusted TLS connection proves the name works (no key needed)
+    code="$(curl -sS -o /dev/null -w '%{http_code}' --noproxy '*' --max-time 5 \
+      --resolve "$host:443:127.0.0.1" "$NAME_URL/" 2>/dev/null || true)"
+    if [ -n "$code" ] && [ "$code" != 000 ]; then ok "By name: $NAME_URL"; return 0; fi
+    ui_wait "Certificate for $host ($i s)" 1
+  done
+  ui_spin_end
+  note "By name: $NAME_URL (certificate still on"
+  note "its way; Caddy keeps trying by itself)"
+}
+
 if [ "$WANT_CERT" = 1 ]; then
   if ! setup_cert; then
     [ -n "$DOMAIN" ] && die "the certificate for $DOMAIN did not work (see above). Fix its DNS/port 80, or install without --domain."
@@ -484,6 +598,16 @@ if [ "$WANT_CERT" = 1 ]; then
   fi
 else
   setup_direct
+fi
+if [ "$(old FATLLM_MODE)" = direct ]; then
+  setup_name
+else
+  remove_name   # with a public certificate the hub already has a name
+fi
+set_conf FATLLM_NAME_URL "$NAME_URL"
+if [ "$NAME_URL" != "$OLD_NAME_URL" ]; then   # the agent reads it at start (the panel shows it)
+  systemctl restart fatllm >/dev/null 2>&1 || true
+  check_local || warn "the agent did not come back after the by-name change"
 fi
 
 # servers already connected get the new version too

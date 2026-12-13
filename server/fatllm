@@ -133,18 +133,40 @@ print_servers() {
 }
 S_DOT_SEP="·"; [ "${UI_U:-1}" = 1 ] || S_DOT_SEP="-"
 
+name_answers() {  # 0 when the by-name address answers over a publicly trusted certificate
+  local h="${FATLLM_NAME_URL#https://}" code
+  [ -n "${FATLLM_NAME_URL:-}" ] || return 1
+  code="$(curl -sS -o /dev/null -w '%{http_code}' --noproxy '*' --max-time 8 \
+    --resolve "${h%%/*}:443:127.0.0.1" "$FATLLM_NAME_URL/" 2>/dev/null || true)"
+  [ -n "$code" ] && [ "$code" != 000 ]
+}
+
 # ------------------------------------------------------------------ hub: key / status / log
 show_key() {  # [key name]
-  local name="${1:-}" url exp
+  local name="${1:-}" url exp nurl
   url="$(adm show ${name:+"$name"})" || exit 1
   exp="$(key_expiry "${name:-main}")"
+  nurl="${FATLLM_NAME_URL:+$FATLLM_NAME_URL/${url##*/}}"
   ui_head "KEY" "${name:+"$name · "}give the whole line to your AI"
-  printf '  %s%sFATLLM key: %s%s\n' "$G" "$B" "$url" "$R"
-  ui_head "PANEL" "open it in your phone's browser"
-  printf '  %s%s/panel%s\n' "$C" "$url" "$R"
-  if [ "${FATLLM_MODE:-direct}" = cert ]; then
+  if [ -n "$nurl" ]; then
+    # by name on 443 first: the one address every AI agent can reach (cloud ones included)
+    printf '  %s%sFATLLM key: %s%s\n' "$G" "$B" "$nurl" "$R"
+    note "By name on 443: works for every AI agent,"
+    note "Claude Code on the web and claude.ai too."
+    ui_head "FROM IRAN" "plain address, no name"
+    printf '  %s%s%s\n' "$C" "$url" "$R"
+    ui_head "PANEL" "open it in your phone's browser"
+    printf '  %s%s/panel%s\n' "$C" "$nurl" "$R"
     ui_head "MCP" "claude.ai / ChatGPT connector"
-    printf '  %s/mcp\n' "$url"
+    printf '  %s/mcp\n' "$nurl"
+  else
+    printf '  %s%sFATLLM key: %s%s\n' "$G" "$B" "$url" "$R"
+    ui_head "PANEL" "open it in your phone's browser"
+    printf '  %s%s/panel%s\n' "$C" "$url" "$R"
+    if [ "${FATLLM_MODE:-direct}" = cert ]; then
+      ui_head "MCP" "claude.ai / ChatGPT connector"
+      printf '  %s/mcp\n' "$url"
+    fi
   fi
   echo
   ui_rule
@@ -152,9 +174,12 @@ show_key() {  # [key name]
   ui_kv "gives" "root on all connected servers"
   ui_kv "keep" "it secret, like a password"
   ui_rule
-  if [ "${FATLLM_MODE:-direct}" != cert ]; then
+  if [ "${FATLLM_MODE:-direct}" != cert ] && [ -z "$nurl" ]; then
     note "Self-signed certificate: the browser warns"
     note "once (Advanced > Proceed). That's normal."
+    note "AI agents in the cloud (Claude Code on the"
+    note "web) reach only https://name:443. Turn on:"
+    note "  fatllm name on"
   fi
   [ "$exp" = EXPIRED ] && warn "This key has expired: fatllm expire never"
   echo
@@ -181,6 +206,10 @@ show_status() {
   done
   if api GET /info >/dev/null 2>&1; then ui_dot good "self-test" "answers on port ${FATLLM_PORT:-?}"
   else ui_dot bad "self-test" "no answer"; bad=1; fi
+  if [ -n "${FATLLM_NAME_URL:-}" ]; then
+    if name_answers; then ui_dot good "by name" "443, public certificate"
+    else ui_dot warn "by name" "not answering yet (certificate?)"; fi
+  fi
   # through this server's own public address: catches a local firewall (some providers can't loop back)
   local pub
   pub="$(curl -sk --noproxy '*' --max-time 6 -o /dev/null -w '%{http_code}' "${FATLLM_PUBLIC_URL:-https://0}/" 2>/dev/null || true)"
@@ -192,6 +221,7 @@ show_status() {
   ui_rule
   n_keys="$(adm keys | jq_py 'print(len(d))' 2>/dev/null || echo '?')"
   ui_kv "address" "${FATLLM_PUBLIC_URL:-?}"
+  ui_kv "by name" "${FATLLM_NAME_URL:-off (fatllm name on)}"
   ui_kv "cert" "$(mode_label)"
   ui_kv "keys" "$n_keys $S_DOT_SEP main: $(key_expiry main)"
   ui_kv "last" "$(last_action)"
@@ -413,8 +443,14 @@ node_leave() {  # [-y]
 }
 
 uninstall_local() {
-  systemctl disable --now fatllm fatllm-caddy >/dev/null 2>&1 || true
-  rm -f /etc/systemd/system/fatllm.service /etc/systemd/system/fatllm-caddy.service
+  local f
+  for f in /etc/caddy/*/fatllm.caddy; do
+    [ -f "$f" ] && grep -q '^# FATLLM: written by install.sh' "$f" || continue
+    rm -f "$f"; systemctl reload caddy >/dev/null 2>&1 || true
+  done
+  systemctl disable --now fatllm fatllm-caddy fatllm-name >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/fatllm.service /etc/systemd/system/fatllm-caddy.service \
+    /etc/systemd/system/fatllm-name.service
   systemctl daemon-reload
   rm -rf /opt/fatllm /etc/fatllm /var/lib/fatllm /var/log/fatllm
   rm -f /usr/local/bin/fatllm
@@ -515,6 +551,7 @@ hub_menu() {
       10) echo
           note "Now: port ${FATLLM_PORT:-?}, $(mode_label)."
           printf '  %s1%s new port  %s2%s self-signed  %s3%s public cert\n' "$A" "$R" "$A" "$R" "$A" "$R"
+          printf '  %s4%s by name on 443 (for cloud AI agents)\n' "$A" "$R"
           case "$(ask "  Choose: ")" in
             1) p="$(ask "  New port (Enter = random 9001-9999): ")"; p="${p:-random}"
                if [ "$p" = random ] || [[ "$p" =~ ^[0-9]+$ ]]; then
@@ -522,6 +559,7 @@ hub_menu() {
                else warn "Not a number."; fi ;;
             2) sub mode direct ;;
             3) d="$(ask "  Your domain (Enter = <ip>.sslip.io): ")"; sub mode cert ${d:+--domain "$d"} ;;
+            4) sub name on ;;
           esac
           pause ;;
       11) sub update; pause ;;
@@ -586,6 +624,7 @@ usage() {
   ui_head "MAINTENANCE"
   ui_cmd "fatllm port N" "N or random"
   ui_cmd "fatllm mode M" "direct or cert"
+  ui_cmd "fatllm name on|off" "by name, for cloud AI"
   ui_cmd "fatllm update" "update hub + servers"
   ui_cmd "fatllm uninstall" "remove everything"
   echo
@@ -687,6 +726,16 @@ case "${cmd:-key}" in
       cert | caddy | public) run_installer --cert "$@" ;;
       tunnel) die "the tunnel mode was removed: it was unstable. 'direct' (default) works everywhere." ;;
       *) die "usage: fatllm mode direct | cert [--domain NAME]" ;;
+    esac ;;
+  name)
+    case "${1:-status}" in
+      on) run_installer --name ;;
+      off) run_installer --no-name ;;
+      status)
+        if [ -z "${FATLLM_NAME_URL:-}" ]; then note "No by-name address. Turn it on: fatllm name on"
+        elif name_answers; then ok "By name: $FATLLM_NAME_URL (public certificate)"
+        else warn "By name: $FATLLM_NAME_URL is not answering yet"; fi ;;
+      *) die "usage: fatllm name [on | off | status]" ;;
     esac ;;
   update)
     run_installer "$@" ;;

@@ -64,6 +64,9 @@ LISTEN = ENV("FATLLM_LISTEN", "") or "127.0.0.1"
 PORT = int(ENV("FATLLM_LOCAL_PORT", "") or 47100)
 MODE = ENV("FATLLM_MODE", "direct").strip() or "direct"
 PUBLIC_URL = ENV("FATLLM_PUBLIC_URL", "").strip().rstrip("/")
+# A second address by name on port 443 (https://fat.<ip>.sslip.io), served by a local Caddy in front of
+# this agent. Cloud agents (Claude Code on the web, claude.ai) can only reach https://<name>:443.
+NAME_URL = ENV("FATLLM_NAME_URL", "").strip().rstrip("/")
 TLS_CERT = ENV("FATLLM_TLS_CERT", "").strip()
 TLS_KEY = ENV("FATLLM_TLS_KEY", "").strip()
 STATE_DIR = ENV("FATLLM_STATE_DIR", "/var/lib/fatllm")
@@ -82,6 +85,7 @@ HUB_URL = ENV("FATLLM_HUB", "").strip().rstrip("/")
 NODE_TOKEN = ENV("FATLLM_NODE_TOKEN", "").strip()
 HUB_CA = ENV("FATLLM_HUB_CA", "").strip()
 HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$")
+HOSTPORT_RE = re.compile(r"^(\[[0-9A-Fa-f:.]{2,45}\]|[A-Za-z0-9.-]{1,253})(:\d{1,5})?$")
 # A pinned (self-signed) hub is checked by its certificate, not its name, so the node may put an
 # everyday site name in TLS (SNI). Networks that cut TLS sent to a bare IP or to an unknown name
 # (Iran) let such a connection through. HUB_SNI is the name that got through last time.
@@ -1625,17 +1629,28 @@ class Handler(BaseHTTPRequestHandler):
         return None, None, None, path
 
     def root(self):
+        """The address this request came in on. Forwarded headers count only from 127.0.0.1 (a local
+        Caddy: the by-name address on 443, or cert mode); every host is checked."""
+        loop = self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+        xfh = (self.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+        if loop and HOSTPORT_RE.match(xfh):
+            return "https://" + xfh
         if PUBLIC_URL:
             return PUBLIC_URL
-        host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "%s:%d" % (LISTEN, PORT))
-        host = host.split(",")[0].strip()
+        host = (self.headers.get("Host") or "").split(",")[0].strip()
+        if not HOSTPORT_RE.match(host):
+            host = "%s:%d" % (LISTEN, PORT)
         local = host.startswith("127.") or host.startswith("localhost") or host.startswith("[::1]")
         default = "https" if (TLS_CERT or not local) else "http"
-        proto = (self.headers.get("X-Forwarded-Proto") or default).split(",")[0].strip()
-        return "%s://%s" % (proto, host)
+        proto = ((self.headers.get("X-Forwarded-Proto") or "") if loop else "").split(",")[0].strip()
+        return "%s://%s" % (proto if proto in ("http", "https") else default, host)
 
     def base(self):
         return self.root() + "/" + self.token
+
+    def node_url(self):
+        """The address servers join and dial: the plain one, never the by-name one."""
+        return PUBLIC_URL or self.root()
 
     # --- dispatch
     def do_GET(self):
@@ -1753,7 +1768,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/stats" and get:
             s = call(self.target(q), "stats", {}, self.ctx)
             s.update({"mode": MODE, "expires": key.get("expires", 0), "key_name": key["name"], "port": PORT,
-                      "hub": NAME, "fatllm_cli": bool(shutil.which("fatllm") or os.path.exists(
+                      "hub": NAME, "name_url": NAME_URL, "fatllm_cli": bool(shutil.which("fatllm") or os.path.exists(
                           "/usr/local/bin/fatllm"))})
             return self.send_json(200, s)
         if path == "/audit" and get:
@@ -2024,7 +2039,7 @@ class Handler(BaseHTTPRequestHandler):
                 d["joins"].append({"name": name, "token": token, "expires": expires})
             STORE.modify(upd)
             audit({"a": "server-add", "key": who, "ip": ip, "name": name})
-            return self.send_json(200, {"name": name, "command": join_command(token, self.root()),
+            return self.send_json(200, {"name": name, "command": join_command(token, self.node_url()),
                                         "expires": expires})
         if path == "/admin/servers/remove":
             name = str(body.get("name") or "")
@@ -2146,7 +2161,7 @@ class Handler(BaseHTTPRequestHandler):
             sni = str(q.get("sni") or "")[:253]
             audit({"a": "join-download", "name": join["name"], "ip": self.client_ip(),
                    "detail": "TLS name " + sni if HOST_RE.match(sni) else ""})
-            return self.send(200, join_script(join, self.root(), sni), "text/x-shellscript; charset=utf-8")
+            return self.send(200, join_script(join, self.node_url(), sni), "text/x-shellscript; charset=utf-8")
         files = {"/agent.py": os.path.abspath(__file__), "/ui.sh": UI_FILE, "/fatllm": CLI_FILE,
                  "/hub.pem": TLS_CERT}
         p = files.get(path)

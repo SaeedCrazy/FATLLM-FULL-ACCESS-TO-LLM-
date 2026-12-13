@@ -166,7 +166,8 @@ class HubTest(unittest.TestCase):
         write_keys(cls.keys)
         cls.env = dict(os.environ, FATLLM_ROLE="hub", FATLLM_LOCAL_PORT=str(cls.port), FATLLM_KEYS=cls.keys,
                        FATLLM_STATE_DIR=os.path.join(cls.tmp, "state"), FATLLM_LOG_DIR=os.path.join(cls.tmp, "log"),
-                       FATLLM_CONF=os.path.join(cls.tmp, "fatllm.env"), FATLLM_CLIENT=SRV)
+                       FATLLM_CONF=os.path.join(cls.tmp, "fatllm.env"), FATLLM_CLIENT=SRV,
+                       FATLLM_NAME_URL="https://fat.example.test")
         cls.proc = start_agent(dict(cls.env))
         cls.base = "http://127.0.0.1:%d/%s" % (cls.port, TOKEN)
         cls.c = Client(cls.base)
@@ -441,6 +442,15 @@ class HubTest(unittest.TestCase):
         self.assertEqual(self.c.json("/admin/servers", {"name": "main"})[0], 400)
         self.assertEqual(self.c.json("/admin/servers/remove", {"name": "ir-1"})[0], 200)
 
+    def test_by_name_address(self):
+        # a request through the local Caddy (loopback + X-Forwarded-Host) gets keys/srv for that name
+        _, _, body = self.c.call("/srv", headers={"X-Forwarded-Host": "fat.example.test"})
+        self.assertIn(('BAKED_KEY="https://fat.example.test/%s"' % TOKEN).encode(), body)
+        _, _, body = self.c.call("/srv", headers={"X-Forwarded-Host": "evil.test/x?"})   # not a host: ignored
+        self.assertNotIn(b"evil.test", body)
+        _, s = self.c.json("/stats", method="GET")
+        self.assertEqual(s["name_url"], "https://fat.example.test")
+
     def test_server_join_window(self):
         _, r = self.c.json("/admin/servers", {"name": "w-def"})
         self.assertAlmostEqual(r["expires"] - time.time(), 2 * 3600, delta=120)   # default 2h
@@ -595,6 +605,16 @@ class NodeTest(unittest.TestCase):
             p.terminate()
             p.wait(5)
         shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_join_line_never_uses_the_name(self):
+        # servers in Iran cannot use *.sslip.io names: a join line made through the by-name address
+        # still points at the plain address
+        code, h, body = self.c.call("/admin/servers", json.dumps({"name": "named1"}).encode(), "POST",
+                                    {"Content-Type": "application/json", "X-Forwarded-Host": "fat.example.test"})
+        cmd = json.loads(body)["command"]
+        self.assertNotIn("fat.example.test", cmd)
+        self.assertIn('--resolve "$h:%d:127.0.0.1"' % self.port, cmd)   # dials the plain address
+        self.c.json("/admin/servers/remove", {"name": "named1"})
 
     def test_a_join_script_and_pin(self):
         self.assertIn("--pinnedpubkey 'sha256//", self.command)

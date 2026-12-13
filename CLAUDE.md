@@ -34,9 +34,13 @@ To connect another server, the owner runs `fatllm add-server NAME` on the hub (o
 «افزودن سرور») and pastes the printed line on the other server as root. Never ask for another
 server's root password in chat.
 
-If srv cannot reach the hub: a 403 from the proxy means the cloud environment's network policy
-blocks the host; tell the user to set Network access to Full (or allow the hub's IP). Otherwise
-ask them to run `fatllm status` on the hub and send the output.
+If srv cannot reach the hub: cloud environments (this one included) reach only `https://<name>:443`:
+their proxy refuses bare IP addresses and every other port ("non-443 HTTPS ports" in
+/root/.ccr/README.md), so `https://<ip>:9001/...` fails right after the TLS hello (the 39 bytes it
+gets back are the proxy's own `200 Connection Established`; the hub is fine). Use the by-name key
+(`https://fat.<ip>.sslip.io/fat_...`, printed first by `fatllm key`); if the hub has none, ask the
+owner to run `fatllm update` (adds it through an existing Caddy) or `fatllm name on`. A 403 from
+the proxy means the network policy blocks the host. Otherwise ask for `fatllm status`.
 
 ## Design (v2)
 - **Hub** (`FATLLM_ROLE=hub`): `server/agent.py` serves HTTPS itself (mode `direct`, default) with a
@@ -58,6 +62,15 @@ ask them to run `fatllm status` on the hub and send the output.
   failures in a row and writes the working one back. `FATLLM_PROXY` (or https_proxy when the line is
   run) sends the node through a local HTTP proxy such as a VPN client. A failed join line prints
   curl's reason for every name it tried: that output says what the network blocks.
+- **By name on 443** (`FATLLM_NAME_URL`, `FATLLM_BYNAME` auto|on|off): AI agents in the cloud reach only
+  `https://<name>:443`, so the hub also answers at `https://fat.<ip>.sslip.io` through a Caddy in front
+  of the agent (public certificate, so the claude.ai/ChatGPT connector works too). install.sh
+  `setup_name()`: auto = an existing Caddy whose Caddyfile imports a folder (Hamrah's
+  `/etc/caddy/hamrah.d/*.caddy`, which `hamrah apply` keeps) gets our `fatllm.caddy` there, after
+  `caddy validate`, then reload (refused = file removed, nothing changed); `--name`/`fatllm name on` =
+  our own `fatllm-name` Caddy only when 80 and 443 are free; `--no-name` removes it. The agent answers
+  with the forwarded name only for requests from 127.0.0.1 (`root()`), and join lines/rehome always use
+  the plain `PUBLIC_URL` (`node_url()`): names like *.sslip.io are filtered in Iran.
 - **One op layer** (`run job jobs stat list read write commit info stats audit ping`, plus node-only
   `update set_hub uninstall`): the same code serves local and remote calls. `?on=NAME` / MCP
   `server` pick the target.
