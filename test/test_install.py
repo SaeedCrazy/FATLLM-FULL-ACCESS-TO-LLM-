@@ -189,6 +189,20 @@ allow) echo "$2  ALLOW  Anywhere" >> %s ;; delete) sed -i "\\#^$3 #d" %s ;; esac
             self.assertEqual(f.read(), "22/tcp  ALLOW  Anywhere\n%d/tcp  ALLOW  Anywhere\n" % b)
         self.assertEqual(self.settings()["FATLLM_OPEN_PORTS"], str(b))
 
+    def test_settings_change_without_a_download(self):
+        rc, out = self.install("--port", str(free_port()))
+        self.assertEqual(rc, 0, out)
+        key = self.key_line(out)
+        port = free_port()
+        rc, out = self.cli("port", str(port))           # FATLLM_RAW leads nowhere here
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.settings()["FATLLM_PORT"], str(port))
+        self.assertTrue(self.key_works(re.sub(r":\d+/", ":%d/" % port, key)))
+        rc, out = self.cli("update")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("download failed", out)
+        self.assertTrue(self.key_works(re.sub(r":\d+/", ":%d/" % port, key)))
+
     def test_backup_and_restore(self):
         rc, out = self.install("--port", str(free_port()))
         self.assertEqual(rc, 0, out)

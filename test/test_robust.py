@@ -410,6 +410,22 @@ class SrvTest(HubCase):
         rc, _, err = self.srv("true", key=self.c.base[:-3] + "zzz")
         self.assertEqual(rc, 2)
 
+    def test_get_and_put_like_scp(self):
+        src, box = os.path.join(self.files, "a b.txt"), os.path.join(self.files, "box")
+        os.makedirs(box)
+        with open(src, "w") as f:
+            f.write("one\n")
+        self.assertEqual(self.srv("get", src, "-")[:2], (0, b"one\n"))          # to the screen
+        self.assertEqual(self.srv("get", src)[:2], (0, b"one\n"))
+        self.assertEqual(self.srv("get", src, box)[0], 0)                       # into a folder
+        with open(os.path.join(box, "a b.txt")) as f:
+            self.assertEqual(f.read(), "one\n")
+        os.unlink(os.path.join(box, "a b.txt"))
+        self.assertEqual(self.srv("put", src, box + "/")[0], 0)
+        self.assertEqual(os.listdir(box), ["a b.txt"])
+        shutil.rmtree(box)
+        os.unlink(src)
+
     def test_follow_shows_output_as_it_comes(self):
         t = time.time()
         rc, out, _ = self.srv("--follow", "for i in 1 2 3; do echo line $i; sleep 1; done; printf 'سلام'; exit 3")

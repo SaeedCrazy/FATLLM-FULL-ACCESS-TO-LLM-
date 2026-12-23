@@ -81,6 +81,11 @@ pkg_install() {  # install a package with whatever package manager is present
   else return 1; fi
 }
 
+change_settings() {  # this version's own installer with these options: needs no download
+  if [ -z "${FATLLM_LOCAL_SRC:-}" ] && [ -f "$APP/src/install.sh" ] && [ -f "$APP/src/server/agent.py" ]; then
+    bash "$APP/src/install.sh" --local "$@"
+  else run_installer "$@"; fi
+}
 run_installer() {  # the latest install.sh with these options (keeps keys, port and servers)
   local tmp; tmp="$(mktemp -d)"
   if [ -n "${FATLLM_LOCAL_SRC:-}" ]; then bash "$FATLLM_LOCAL_SRC/install.sh" --local "$@"; return; fi
@@ -238,7 +243,7 @@ show_status() {
   ui_kv "keys" "$n_keys $S_DOT_SEP $mk: $(key_expiry "$mk")"
   ui_kv "last" "$(last_action)"
   ui_rule
-  note "Something wrong? Check and repair: fatllm doctor"
+  note "Something wrong? Run: fatllm doctor"
   note "Not reachable from outside? Open TCP port"
   note "${FATLLM_PORT:-?} in your provider's firewall panel."
   [ "$bad" = 0 ] || note "details: journalctl -u fatllm -n 50"
@@ -247,12 +252,12 @@ show_status() {
 
 # ------------------------------------------------------------------ check-up (hub and node)
 wrap_dot() {  # good|warn|bad "label" "a text of any length"
-  local w=$(( UI_COLS - 6 )) line first=1
-  if [ $(( ${#2} + ${#3} + 6 )) -le "$UI_COLS" ]; then ui_dot "$1" "$2" "$3"; return; fi
+  local line label=${#2}
+  [ "$label" -ge 11 ] || label=11
+  if [ $(( label + ${#3} + 5 )) -le "$UI_COLS" ]; then ui_dot "$1" "$2" "$3"; return; fi
   ui_dot "$1" "$2" ""
-  while IFS= read -r line; do printf '    %s%s%s\n' "$D" "$line" "$R"; first=0; done \
-    < <(printf '%s\n' "$3" | fold -s -w "$w")
-  : "$first"
+  while IFS= read -r line; do printf '    %s%s%s\n' "$D" "${line% }" "$R"; done \
+    < <(printf '%s\n' "$3" | fold -s -w $(( UI_COLS - 6 )))
 }
 doctor() {
   local st what det bad=0 warnings=0 out rc=0
@@ -280,7 +285,7 @@ doctor() {
   elif [ "$rc" != 0 ] && [ -z "$out" ]; then warn "The check itself failed."; bad=1
   elif [ "$warnings" != 0 ]; then ok "It works; see the yellow lines."
   else ok "Everything is fine."; fi
-  if ! is_node; then note "Still not reachable from outside? Open TCP"; note "port ${FATLLM_PORT:-?} in your provider's firewall panel."; fi
+  if ! is_node; then note "Still not reachable from outside? Open TCP"; note "port ${FATLLM_PORT:-?} in your provider's panel."; fi
   echo
   return "$bad"
 }
@@ -297,7 +302,7 @@ backup() {  # [FILE]: keys, connected servers, settings and the certificate
   if ! ( umask 077; tar -czf "$file" -C "$t" fatllm-backup ); then rm -rf "${t:?}"; die "could not write $file"; fi
   rm -rf "${t:?}"
   chmod 600 "$file"
-  ok "Saved: $file"
+  ok "Saved:"; note "$file"
   note "It holds your keys: keep it as safe as a"
   note "password. Bring it back with:"
   note "  fatllm restore FILE"
@@ -522,15 +527,15 @@ for k in d["keys"]:
 }
 
 # ------------------------------------------------------------------ node (a server connected to a hub)
-node_state() {  # TSV: connected hub error age
+node_state() {  # TSV: connected hub error age way
   adm node | jq_py '
-print("\x1f".join((str(d.get("connected", False)), d.get("hub", ""), d.get("error", ""), str(int(time.time() - d.get("time", 0)) if d.get("time") else -1))))' 2>/dev/null \
-    || printf 'False\037\037\037-1\n'
+print("\x1f".join((str(d.get("connected", False)), d.get("hub", ""), d.get("error", ""), str(int(time.time() - d.get("time", 0)) if d.get("time") else -1), d.get("via", ""))))' 2>/dev/null \
+    || printf 'False\037\037\037-1\037\n'
 }
 
 node_status() {
-  local con err age
-  IFS=$US read -r con _ err age < <(node_state)
+  local con err age via
+  IFS=$US read -r con _ err age via < <(node_state)
   ui_head "STATUS" "\"${FATLLM_NAME:-?}\" $S_DOT_SEP connected server"
   echo
   if agent_up; then ui_dot good "agent" "running"; else ui_dot bad "agent" "stopped (fatllm on)"; fi
@@ -541,13 +546,14 @@ node_status() {
   ui_rule
   ui_kv "hub" "${FATLLM_HUB:-?}"
   ui_kv "name" "${FATLLM_NAME:-?}"
-  if [ -n "${FATLLM_HUB_CA:-}" ]; then ui_kv "tls name" "${FATLLM_HUB_SNI:-none}"; fi
-  if [ -n "${FATLLM_HUB_ALT:-}" ]; then ui_kv "2nd way" "${FATLLM_HUB_ALT#https://}"; fi
+  if [ -n "$via" ]; then ui_kv "way" "$via"
+  elif [ -n "${FATLLM_HUB_CA:-}" ]; then ui_kv "tls name" "${FATLLM_HUB_SNI:-none}"; fi
+  if [ -n "${FATLLM_HUB_ALT:-}" ]; then ui_kv "spare" "${FATLLM_HUB_ALT#https://}"; fi
   if [ -n "${FATLLM_PROXY:-}" ]; then ui_kv "proxy" "$FATLLM_PROXY"; fi
   ui_rule
   note "It dials out to the hub: no open port"
   note "needed. Key and panel live on the hub."
-  note "Not connected? Test every way: fatllm doctor"
+  note "Not connected? Run: fatllm doctor"
   echo
 }
 
@@ -569,6 +575,7 @@ uninstall_local() {
     rm -f "$f"; systemctl reload caddy >/dev/null 2>&1 || true
   done
   adm close-ports >/dev/null 2>&1 || true
+  rmdir /etc/caddy/fatllm.d 2>/dev/null || true
   if [ -f /etc/caddy/Caddyfile ] && grep -q '^import /etc/caddy/fatllm.d/' /etc/caddy/Caddyfile; then
     sed -i '/^# FATLLM: written by install.sh (fatllm name)$/d; /^import \/etc\/caddy\/fatllm.d\//d' /etc/caddy/Caddyfile
     systemctl reload caddy >/dev/null 2>&1 || true
@@ -854,19 +861,19 @@ case "${cmd:-key}" in
   port)
     p="${1:-}"
     { [ "$p" = random ] || [[ "$p" =~ ^[0-9]+$ ]]; } || die "usage: fatllm port <number|random>   (now: ${FATLLM_PORT:-?})"
-    run_installer --port "$p" ;;
+    change_settings --port "$p" ;;
   mode)
     m="${1:-}"; [ $# -gt 0 ] && shift
     case "$m" in
-      direct | selfsigned | self-signed) run_installer --no-cert "$@" ;;
-      cert | caddy | public) run_installer --cert "$@" ;;
+      direct | selfsigned | self-signed) change_settings --no-cert "$@" ;;
+      cert | caddy | public) change_settings --cert "$@" ;;
       tunnel) die "the tunnel mode was removed: it was unstable. 'direct' (default) works everywhere." ;;
       *) die "usage: fatllm mode direct | cert [--domain NAME]" ;;
     esac ;;
   name)
     case "${1:-status}" in
-      on) if [ -n "${2:-}" ]; then run_installer --name-host "$2"; else run_installer --name; fi ;;
-      off) run_installer --no-name ;;
+      on) if [ -n "${2:-}" ]; then change_settings --name-host "$2"; else change_settings --name; fi ;;
+      off) change_settings --no-name ;;
       status)
         if [ -z "${FATLLM_NAME_URL:-}" ]; then note "No by-name address. Turn it on: fatllm name on"
         elif name_answers; then ok "By name: $FATLLM_NAME_URL (public certificate)"

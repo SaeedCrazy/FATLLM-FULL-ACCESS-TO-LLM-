@@ -29,6 +29,7 @@ CERT_FILE="${FATLLM_CERT_FILE:-$HOME/.fatllm-cert}"   # pinned self-signed certi
 WAY_FILE="${KEY_FILE}-way"                            # which of the hub's two addresses works from here
 
 die() { echo "srv: $*" >&2; exit 2; }
+command -v curl >/dev/null 2>&1 || die "srv needs curl; install it first (apt-get install -y curl)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/srv.XXXXXX")" || die "could not make a temporary folder"
 trap 'rm -rf "${WORK:?}"' EXIT
 
@@ -356,12 +357,14 @@ case "$cmd" in
   guide) simple 30 / ;;
   get)
     [ -n "${2:-}" ] || die "usage: srv get <remote path> [local path]"
-    if [ -n "${3:-}" ]; then get_file "$2" "$3"
+    if [ -n "${3:-}" ] && [ -d "$3" ]; then get_file "$2" "${3%/}/$(basename -- "$2")"       # into a folder, like scp
+    elif [ -n "${3:-}" ] && [ "$3" != - ]; then get_file "$2" "$3"
     else get_file "$2" "$WORK/stdout" >/dev/null; cat "$WORK/stdout"; fi
     ;;
   put)
     [ -n "${2:-}" ] && [ -n "${3:-}" ] || die "usage: srv put <local file> <remote path> [mode]"
     [ -f "$2" ] || die "no such local file: $2"
+    case "$3" in */) set -- "$1" "$2" "$3$(basename -- "$2")" "${4:-}" ;; esac
     q="path=$(urlenc "$3")$(onq)"
     [ -z "${4:-}" ] || q="$q&mode=$(urlenc "$4")"
     simple 7200 "/file?$q" -T "$2" -H 'Expect:' --speed-limit 1 --speed-time 120

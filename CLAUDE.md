@@ -16,9 +16,12 @@ anything on their side except the install one-liner, the join line, or a `fatllm
    - `./srv --on NAME 'command'` runs it on a joined server (`./srv servers` lists them, online or not)
    - `./srv --all 'command'` runs it on every online server at once (per-server output, own job id each)
    - `./srv - <<'EOF' ... EOF` for scripts
-   - `./srv job <id>` when a command was still running (it keeps running on the server)
+   - `./srv --follow 'command'` for long ones: stays until it ends, shows output as it comes
+   - `./srv job <id>` when a command was still running (it keeps running on the server; exit 75)
    - `./srv get <remote> [local]`, `./srv put <local> <remote> [mode]`, `./srv info` (all take `--on`)
-   - srv retries dropped connections with the same job id, so a command never runs twice.
+   - srv retries dropped connections with the same job id, so a command never runs twice. It exits
+     with the command's own code, 75 = still running, 2 = srv itself could not do it. When the
+     address in the key is out of reach it tries the hub's other one (by name on 443 / by IP).
 3. Work on your own. The owner granted root and does not want approval prompts for routine
    work. Ask first only before unrecoverable data loss, or before something that could lock
    them out (SSH, firewall, network config: keep their current SSH access working).
@@ -29,7 +32,7 @@ anything on their side except the install one-liner, the join line, or a `fatllm
   `--on` the server in Iran.
 - Sites blocked from inside Iran (Telegram, AI APIs, GitHub): run them on the foreign hub/server.
 - A joined server that is offline answers 503; it reconnects by itself. Tell the owner to run
-  `fatllm status` on that server if it stays offline.
+  `fatllm doctor` on that server if it stays offline: it tries every way to the hub.
 To connect another server, the owner runs `fatllm add-server NAME` on the hub (or the panel's
 «افزودن سرور») and pastes the printed line on the other server as root. Never ask for another
 server's root password in chat.
@@ -40,7 +43,8 @@ their proxy refuses bare IP addresses and every other port ("non-443 HTTPS ports
 gets back are the proxy's own `200 Connection Established`; the hub is fine). Use the by-name key
 (`https://fat.<ip>.sslip.io/fat_...`, printed first by `fatllm key`); if the hub has none, ask the
 owner to run `fatllm update` (adds it through an existing Caddy) or `fatllm name on`. A 403 from
-the proxy means the network policy blocks the host. Otherwise ask for `fatllm status`.
+the proxy means the network policy blocks the host. Otherwise ask for `fatllm doctor`
+on the hub (it checks service, port, firewall, address, certificate, disk, servers and repairs).
 
 ## Design (v2)
 - **Hub** (`FATLLM_ROLE=hub`): `server/agent.py` serves HTTPS itself (mode `direct`, default) with a
@@ -52,14 +56,19 @@ the proxy means the network policy blocks the host. Otherwise ask for `fatllm st
   `/node/poll` (results to `/node/result`), so they need no open port. The join line is
   `curl -fsSk --pinnedpubkey 'sha256//PIN' https://hub/join_XXX | bash` (pin = the hub's key, so
   the download cannot be swapped); it installs the node with its own node token and the hub's
-  certificate as its CA. Join tokens live 2 h and die on first contact.
+  certificate as its CA. Join tokens live 2 h (24 h or 7 d on request, in the
+  panel) and die on first contact.
 - **Getting out of filtered networks (Iran):** a TLS connection to a bare IP carries no name (SNI), and
   filters reset it (curl error 35 "Connection reset by peer" right after the hello). A pinned hub is
   verified by its certificate alone, so nodes send a cover name instead: the join line loops over
   `COVERS` (`FATLLM_COVERS` on the hub; default www.speedtest.net, www.digikala.com, www.google.com,
   www.microsoft.com) and then the bare address, with `--resolve`, and passes the name that worked as
-  `?sni=`. The node (`HubLink`) starts with it (`FATLLM_HUB_SNI`), moves to the next name after two
-  failures in a row and writes the working one back. `FATLLM_PROXY` (or https_proxy when the line is
+  `?sni=`. The node (`HubLink`) starts with it (`FATLLM_HUB_SNI`), moves to the next route after two
+  failures in a row and writes the working name back. Routes in order: the hub's address with each name,
+  the bare address, the by-name address on 443 (`FATLLM_HUB_ALT`, dialled at the hub's own IP, no DNS),
+  the address before the last move (`FATLLM_HUB_PREV`); every 10 minutes it tries to go home to the
+  first. A dead connection is noticed by the hub's heartbeats (`beat`), requests a node does not confirm
+  (`got`) are sent again, and the node drops the ones it has already seen. `FATLLM_PROXY` (or https_proxy when the line is
   run) sends the node through a local HTTP proxy such as a VPN client. A failed join line prints
   curl's reason for every name it tried: that output says what the network blocks.
 - **By name on 443** (`FATLLM_NAME_URL`, `FATLLM_BYNAME` auto|on|off): AI agents in the cloud reach only
@@ -68,17 +77,28 @@ the proxy means the network policy blocks the host. Otherwise ask for `fatllm st
   `setup_name()`: auto = an existing Caddy whose Caddyfile imports a folder (Hamrah's
   `/etc/caddy/hamrah.d/*.caddy`, which `hamrah apply` keeps) gets our `fatllm.caddy` there, after
   `caddy validate`, then reload (refused = file removed, nothing changed); `--name`/`fatllm name on` =
-  our own `fatllm-name` Caddy only when 80 and 443 are free; `--no-name` removes it. The agent answers
+  our own `fatllm-name` Caddy only when 443 is free (never advise `fatllm port 443` on a server with a
+  site or VPN); `--no-name` removes it. The agent answers
   with the forwarded name only for requests from 127.0.0.1 (`root()`), and join lines/rehome always use
   the plain `PUBLIC_URL` (`node_url()`): names like *.sslip.io are filtered in Iran.
-- **One op layer** (`run job jobs stat list read write commit info stats audit ping`, plus node-only
+- **One op layer** (`run job jobs stat list read write commit info stats audit ping doctor`, plus node-only
   `update set_hub uninstall`): the same code serves local and remote calls. `?on=NAME` / MCP
   `server` pick the target.
 - **No double runs:** clients pass `?id=<8-32 hex>`; asking again with the same id returns the same
-  job. Jobs write to log files and survive dropped connections and agent restarts (`KillMode=process`).
+  job. Jobs write output and exit code to files under `/var/lib/fatllm/jobs`; a restarted agent adopts
+  the ones still running (`adopt_jobs`, `KillMode=process`), so the exit code is right after an update.
+- **Updates that cannot break it:** install.sh keeps the version before and puts it back when the new
+  one does not answer (`roll_back`); a node's `op_update` leaves a watcher (`UPDATE_WATCH`) that restores
+  the old files when the node is not connected within 3 minutes. The installer keeps its own copy in
+  `/opt/fatllm/src`, so `fatllm port/mode/name` need no download; downloads fall back to jsDelivr.
+- **Firewall:** `firewall()` in agent.py adds one accept rule for our port in ufw, firewalld, iptables or
+  nftables (whichever blocks it), at install, before each start (`admin open-ports`) and every ten
+  minutes; `/var/lib/fatllm/firewall.json` lists the rules so that they are removed on a port change or
+  uninstall. It never touches other rules, defaults or SSH.
+- **Settings file** `/etc/fatllm/fatllm.env` is read by systemd *and* sourced by bash: no spaces in values.
 - **Keys:** `/etc/fatllm/keys.json` (0600, flock, reloaded on change): named keys with expiry, nodes,
   pending joins. A v1 `FATLLM_TOKEN` is migrated as key `main`. A key may be read-only (`"ro": true`,
-  `fatllm keys add NAME --read-only`): the agent refuses /run, /file writes, /job kill, /admin and the
+  `fatllm keys add NAME --read-only`; the panel hides what it cannot do): the agent refuses /run, /file writes, /job kill, /admin and the
   MCP run_command/write_file tools for it (403) — a safe key to hand a weaker agent.
 - **Local admin:** the hub writes a root-only `/var/lib/fatllm/cli.token`; `fatllm` (through
   `agent.py admin api ...`) sends it as a Bearer header from 127.0.0.1, so the CLI keeps working
@@ -88,7 +108,8 @@ the proxy means the network policy blocks the host. Otherwise ask for `fatllm st
 
 ## Files
 - `install.sh`: hub installer; never asks anything (re-runs itself with sudo). Options `--port N|random`,
-  `--cert`, `--domain`, `--email`, `--expire`, `--new-key`, `--local` (this checkout). Re-running keeps
+  `--cert`, `--domain`, `--email`, `--expire`, `--new-key`, `--ip`, `--name`, `--name-host`, `--no-name`,
+  `--local` (this checkout). Re-running keeps
   keys, port and servers. A node refuses it (`fatllm leave` first).
 - `server/agent.py`: hub and node (Python 3.6+, standard library only); docstring lists the HTTP API.
   `agent.py admin ...` = key-store chores for `fatllm` (token, show, keys, add, remove, rotate, expire,
@@ -96,23 +117,33 @@ the proxy means the network policy blocks the host. Otherwise ask for `fatllm st
 - `server/panel.html`: owner's web panel at `<key>/panel` (Persian, RTL, phone-first, Pingo theme from
   the EZ/xui-chain panels, dark/light; one self-contained file, nonce CSP, no external requests).
   Server switcher, dials, terminal (idempotent ids + retry), files, activity, keys, add-server flow.
-  Check it at 390px in both themes with Playwright before committing (no sideways scroll, no console errors).
+  Commands it started are found again after a reload (`localStorage fatllm.running`); the phone's back
+  button closes sheets first; a read-only key gets a look-only panel (`.ro .rw`).
+  Check it at 390px in both themes before committing (no sideways scroll, no console errors): run
+  `SHOTS=/some/folder python3 -m unittest test.test_panel` and look at the pictures.
 - `server/ui.sh`: terminal look for install.sh and fatllm (Pingo palette: truecolor, 256 or plain;
   ASCII fallback `FATLLM_ASCII=1`). Never wider than the screen: check output at 46 columns
   (`script -qc "stty cols 46; ..."`).
-- `server/fatllm`: the owner's CLI (menu with no arguments). Hub: key, status, servers, add-server,
-  remove-server, keys, rotate, expire, log, off/on, port, mode, test, update, uninstall. Node: status,
-  log, off/on, leave.
+- `server/fatllm`: the owner's CLI (menu with no arguments). Hub: key, status, doctor, servers,
+  add-server (`--host` logs in over SSH, sudo for a non-root user), remove-server, keys, rotate, expire,
+  log, off/on, port, mode, name, test, update, backup, restore, uninstall. Node: status, doctor, log,
+  off/on, leave.
 - `srv`: client. The agent serves it at `<key>/srv` with the key built in.
 - `.claude/settings.json`: allows `./srv`, `srv`, `~/srv` and the `fatllm` MCP tools without prompts,
   and runs `.claude/session-start.sh`.
 
 ## Tests
 - `test/test_agent.py`: hub, a real node over TLS, srv, the `fatllm` CLI.
+- `test/test_robust.py`: what goes wrong in real life: cut connections, agents killed or restarted while a
+  command runs, blocked routes, hub moves, updates that do not start, firewalls, srv's exit codes.
+- `test/test_panel.py` + `test/panel_check.js`: the whole panel in Chromium (skipped without Playwright).
 - `test/test_install.py`: runs the real install.sh with every system path moved into a temp folder
-  and a stand-in systemctl: fresh server (no settings file), re-run, upgrade from version 1.
+  and a stand-in systemctl: fresh server (no settings file), re-run, upgrade from version 1,
+  rollback, backup/restore, settings change without a download.
   install.sh runs under `set -euo pipefail`: a `$(...)` that fails (e.g. reading a file that does not
   exist yet) ends it silently, so guard such reads (`[ -f f ] || return 0`) and keep this test green.
+- After a change to install.sh, the service or the update path, also try it on real systemd: two
+  privileged containers (Ubuntu + systemd), `install.sh --local --ip <container ip>`, join, update, uninstall.
 
 ## Rules
 - Text printed on servers (install.sh, fatllm, agent, join script) stays English: phone SSH apps show

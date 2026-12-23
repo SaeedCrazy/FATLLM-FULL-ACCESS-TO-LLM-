@@ -591,8 +591,11 @@ class NodeTest(unittest.TestCase):
                             FATLLM_CLI_DEST=os.path.join(cls.node_dir, "fatllm"), FATLLM_POLL_WAIT="2",
                             FATLLM_RESTART="true", FATLLM_HUB_SNI="www.example.com",  # a cover TLS name
                             FATLLM_HUB_SNIS="www.speedtest.net", _AGENT=os.path.join(cls.node_dir, "agent.py"))
+        cls.node_env["FATLLM_UNIT"] = os.path.join(cls.tmp, "fatllm.service")
         with open(cls.node_env["FATLLM_CONF"], "w") as f:
             f.write("FATLLM_ROLE=node\nFATLLM_HUB=%s\n" % cls.node_env["FATLLM_HUB"])
+        with open(cls.node_env["FATLLM_UNIT"], "w") as f:       # as version 2.0.0 wrote it
+            f.write("[Service]\nRestart=always\nKillMode=process\nLimitNOFILE=1024\n\n[Install]\n")
         cls.node = start_agent(dict(cls.node_env))
         assert wait_until(cls.online, 20), "node did not connect"
 
@@ -607,6 +610,11 @@ class NodeTest(unittest.TestCase):
             p.terminate()
             p.wait(5)
         shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_old_service_file_gets_what_came_later(self):
+        with open(self.node_env["FATLLM_UNIT"]) as f:
+            self.assertEqual(f.read(), "[Service]\nRestart=always\nKillMode=process\nTasksMax=infinity\n"
+                                       "OOMPolicy=continue\nLimitNOFILE=1024\n\n[Install]\n")
 
     def test_join_line_never_uses_the_name(self):
         # servers in Iran cannot use *.sslip.io names: a join line made through the by-name address

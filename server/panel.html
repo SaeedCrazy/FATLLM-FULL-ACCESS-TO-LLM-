@@ -262,7 +262,7 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
   background: color-mix(in srgb, var(--bg) 74%, transparent); -webkit-backdrop-filter: var(--glass); backdrop-filter: var(--glass);
   border-top: 1px solid var(--line);
 }
-.nav .inner { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; max-width: 560px; margin: 0 auto; }
+.nav .inner { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; max-width: 560px; margin: 0 auto; }
 .nav button { min-height: 54px; border: 0; background: none; border-radius: 14px; color: var(--mut); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; font-size: 11.5px; font-weight: 700; transition: color .15s, background .15s; }
 .nav button[aria-current="page"] { color: var(--fg); background: var(--segbg); }
 .nav button[aria-current="page"] svg { color: var(--acc-l); }
@@ -271,7 +271,7 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
   body { padding-bottom: 24px; padding-right: var(--side); }
   .nav { inset: 0 0 0 auto; width: var(--side); border-top: 0; border-left: 1px solid var(--line); padding: 18px 14px; display: flex; flex-direction: column; }
   .nav .side-only { display: flex; }
-  .nav .inner { grid-template-columns: 1fr; max-width: none; margin: 0; gap: 6px; }
+  .nav .inner { grid-auto-flow: row; grid-template-columns: 1fr; max-width: none; margin: 0; gap: 6px; }
   .nav button { flex-direction: row; justify-content: flex-start; gap: 12px; padding: 0 14px; font-size: 14.5px; min-height: 48px; }
   .top .logo, .top .brand { display: none; }
   main { padding: 22px 28px; }
@@ -302,6 +302,22 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
 .toast { position: fixed; left: 50%; bottom: calc(var(--nav-h) + 24px + env(safe-area-inset-bottom)); transform: translate(-50%, 20px); opacity: 0; z-index: 80; background: var(--card2); border: 1px solid var(--line2); -webkit-backdrop-filter: var(--glass); backdrop-filter: var(--glass); padding: 11px 18px; border-radius: 999px; font-weight: 700; box-shadow: 0 12px 30px rgba(0,0,0,.3); transition: .25s; pointer-events: none; max-width: calc(100vw - 32px); text-align: center; }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 :root[data-theme="light"] .toast { background: #0B1430; color: #fff; }
+.ro .rw { display: none !important; }
+.pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.term .job { display: block; }
+.term .job + .job { margin-top: 4px; }
+.srv .tag { align-self: flex-start; font-size: 11.5px; padding: 2px 9px; }
+.item .more { width: 44px; height: 44px; margin: -6px -8px -6px 0; margin-inline-start: 0; margin-inline-end: -8px; border: 0; background: none; border-radius: 12px; display: grid; place-items: center; color: var(--mut); flex: none; }
+.item .more:hover { background: var(--card2); }
+.bar { height: 6px; border-radius: 3px; background: var(--segbg); overflow: hidden; margin-top: 8px; }
+.bar i { display: block; height: 100%; width: 100%; background: var(--cta); transform-origin: right; transform: scaleX(0); transition: transform .2s; }
+.check { display: flex; gap: 12px; align-items: flex-start; padding: 11px 2px; border-bottom: 1px solid var(--line); }
+.check:last-child { border-bottom: 0; }
+.check .dot { margin-top: 8px; }
+.check b { display: block; font-size: 14.5px; }
+.check span { font-size: 13px; color: var(--mut); overflow-wrap: anywhere; }
+.menu { display: grid; gap: 8px; margin-top: 14px; }
+.menu .btn { justify-content: flex-start; min-height: 50px; border-radius: 14px; }
 .fatal { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
 .fatal .card { max-width: 420px; text-align: center; }
 .fatal .card > svg { width: 44px; height: 44px; color: var(--acc-l); }
@@ -334,7 +350,7 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
           <div class="chips" id="hero-chips"></div>
           <div class="acts">
             <button class="btn pri" id="hero-connect"></button>
-            <button class="btn" id="hero-add"></button>
+            <button class="btn rw" id="hero-add"></button>
           </div>
         </div>
 
@@ -349,8 +365,8 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
           </div>
           <div class="minis" id="minis"></div>
         </div>
-        <h2 class="sec"><span class="eyebrow">QUICK</span>کارهای سریع</h2>
-        <div class="actions" id="actions"></div>
+        <h2 class="sec rw"><span class="eyebrow">QUICK</span>کارهای سریع</h2>
+        <div class="actions rw" id="actions"></div>
       </div>
     </div>
   </section>
@@ -359,10 +375,8 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
   <section class="view" id="v-term" hidden>
     <div class="term-head">
       <h2 class="sec" style="margin:4px 2px">ترمینال</h2>
-      <span class="pill acc" id="t-on"></span>
-      <label class="row" for="t-all" style="margin-inline-start:auto;cursor:pointer;gap:6px;font-size:13px">
-        <input type="checkbox" id="t-all" style="width:18px;height:18px;accent-color:var(--acc)"><span>همه سرورها</span>
-      </label>
+      <span class="pill acc ltr" id="t-on" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block"></span>
+      <button class="ibtn" id="t-copy" aria-label="کپی خروجی" style="margin-inline-start:auto"></button>
       <button class="ibtn" id="t-clear" aria-label="پاک کردن صفحه"></button>
     </div>
     <div class="term" id="t-out" role="log" aria-live="polite"><div class="dim">دستور را پایین بنویس و «اجرا» را بزن. هر دستور با دسترسی root اجرا می‌شود.</div></div>
@@ -374,22 +388,26 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
         <button class="btn danger" id="t-stop" hidden></button>
       </div>
     </div>
-    <p class="help">Ctrl+Enter هم اجرا می‌کند. اگر اتصال قطع شود، همان دستور دوباره اجرا نمی‌شود؛ فقط نتیجه‌اش گرفته می‌شود.</p>
+    <label class="row" for="t-all" id="t-all-row" style="cursor:pointer;gap:10px;min-height:44px">
+      <input type="checkbox" id="t-all" style="width:20px;height:20px;accent-color:var(--acc)"><span>روی همه‌ی سرورهای آنلاین اجرا شود</span>
+    </label>
+    <p class="help" style="margin-top:0">Ctrl+Enter هم اجرا می‌کند. می‌توانی از پنل بیرون بروی: دستور ادامه دارد و وقتی برگردی خروجی‌اش همین‌جاست.</p>
     <div class="hist" id="t-hist"></div>
   </section>
 
   <!-- FILES -->
   <section class="view" id="v-files" hidden>
-    <h2 class="sec" style="margin-top:4px">فایل‌ها <span class="pill acc" id="f-on"></span></h2>
+    <h2 class="sec" style="margin-top:4px">فایل‌ها <span class="pill acc" id="f-on"></span><button class="ibtn more" id="f-refresh" aria-label="به‌روزرسانی فهرست"></button></h2>
     <div class="pathbar">
       <button class="ibtn" id="f-up" aria-label="پوشه‌ی بالاتر"></button>
       <input class="in" id="f-path" aria-label="مسیر" spellcheck="false" autocapitalize="off">
       <button class="ibtn" id="f-go" aria-label="برو"></button>
     </div>
-    <div class="acts" style="margin-top:10px">
+    <div class="acts rw" style="margin-top:10px">
       <button class="btn" id="f-upload"></button>
-      <button class="btn" id="f-refresh"></button>
+      <button class="btn" id="f-new"></button>
     </div>
+    <div class="note small" id="f-prog" role="status" hidden><span></span><div class="bar"><i></i></div></div>
     <input type="file" id="f-file" multiple hidden>
     <ul class="list card" id="f-list" style="margin-top:12px"></ul>
   </section>
@@ -425,22 +443,32 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
           <ol class="steps small">
             <li><b>Claude Code</b>: پیام کپی‌شده را در چت بفرست؛ خودش کلید را ذخیره و گواهی را پین می‌کند.</li>
             <li><b>ایجنت‌های دیگر</b>: همان پیام را بده؛ اول راهنمای کلید را می‌خوانند.</li>
-            <li id="s-mcp-li"><b>کانکتور MCP</b>: <span class="ltr mono" id="s-mcp"></span></li>
+            <li id="s-mcp-li"><b>کانکتور claude.ai یا ChatGPT</b>: در تنظیمات کانکتورها یک کانکتور سفارشی بساز و این آدرس را بده.
+              <button class="btn sm" id="s-mcp-copy" style="margin-top:6px"></button></li>
           </ol>
-          <div class="note warn small" id="s-direct-note" hidden>گواهی این سرور خودامضاست: مرورگر یک بار هشدار می‌دهد (Advanced ← Proceed). کانکتورهای وب (claude.ai) گواهی عمومی می‌خواهند: روی سرور <span class="ltr mono">fatllm mode cert</span>.</div>
+          <div class="note warn small" id="s-direct-note" hidden>این کلید با IP است: ایجنت‌های ابری (Claude Code وب، claude.ai، ChatGPT) به IP خالی نمی‌رسند. برای گرفتن آدرس با اسم، روی هاب بزن: <span class="ltr mono">fatllm name on</span></div>
         </div>
 
-        <h2 class="sec"><span class="eyebrow">EXPIRY</span>انقضای این کلید <span class="pill" id="s-exp"></span></h2>
-        <div class="seg" id="s-exp-seg" role="group" aria-label="انقضای کلید">
+        <h2 class="sec rw"><span class="eyebrow">CARE</span>سلامت و به‌روزرسانی</h2>
+        <div class="card rw">
+          <p class="mut" style="margin:0">بررسی، راه‌های اتصال، گواهی، فایروال و دیسک را می‌بیند و اگر پورت بسته باشد خودش باز می‌کند.</p>
+          <div class="acts">
+            <button class="btn" id="s-doctor"></button>
+            <button class="btn" id="s-update"></button>
+          </div>
+        </div>
+
+        <h2 class="sec rw"><span class="eyebrow">EXPIRY</span>انقضای این کلید <span class="pill" id="s-exp"></span></h2>
+        <div class="seg rw" id="s-exp-seg" role="group" aria-label="انقضای کلید">
           <button data-in="1h" aria-pressed="false">۱ ساعت</button>
           <button data-in="24h" aria-pressed="false">۱ روز</button>
           <button data-in="7d" aria-pressed="false">۷ روز</button>
           <button data-in="never" aria-pressed="false">بدون انقضا</button>
         </div>
 
-        <h2 class="sec"><span class="eyebrow">KEYS</span>کلیدها<button class="btn sm more" id="k-add"></button></h2>
-        <p class="help" style="margin-top:-4px">برای هر ایجنت یک کلید جدا بساز تا هر وقت خواستی فقط همان را قطع کنی.</p>
-        <ul class="list card" id="k-list" style="margin-top:10px"></ul>
+        <h2 class="sec rw"><span class="eyebrow">KEYS</span>کلیدها<button class="btn sm more" id="k-add"></button></h2>
+        <p class="help rw" style="margin-top:-4px">برای هر ایجنت یک کلید جدا بساز تا هر وقت خواستی فقط همان را قطع کنی.</p>
+        <ul class="list card rw" id="k-list" style="margin-top:10px"></ul>
       </div>
       <div>
         <h2 class="sec"><span class="eyebrow">LOOK</span>ظاهر</h2>
@@ -453,8 +481,8 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
         <h2 class="sec"><span class="eyebrow">ABOUT</span>درباره‌ی هاب</h2>
         <div class="card"><dl class="kv" id="s-about"></dl></div>
 
-        <h2 class="sec"><span class="eyebrow">DANGER</span>امنیت</h2>
-        <div class="card">
+        <h2 class="sec rw"><span class="eyebrow">DANGER</span>امنیت</h2>
+        <div class="card rw">
           <p class="mut" style="margin:0">اگر فکر می‌کنی کلید لو رفته، کلید تازه بساز. کلید قبلی همان لحظه باطل می‌شود.</p>
           <div class="acts">
             <button class="btn" id="s-rotate"></button>
@@ -470,7 +498,7 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
   <div class="row side-only side-brand"><div class="logo" id="logo2" aria-hidden="true"></div><div class="brand">FATLLM<small>دسترسی کامل ایجنت</small></div></div>
   <div class="inner" id="tabs">
     <button data-v="home"></button>
-    <button data-v="term"></button>
+    <button data-v="term" class="rw"></button>
     <button data-v="files"></button>
     <button data-v="activity"></button>
     <button data-v="settings"></button>
@@ -527,6 +555,8 @@ const I = {
   box: '<path d="m12 3.5 8 4.5v8L12 20.5 4 16V8z"/><path d="m4 8 8 4.5L20 8M12 12.5v8"/>',
   route: '<circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M8.5 18H15a3 3 0 0 0 0-6H9a3 3 0 0 1 0-6h6.5"/>',
   globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.6 3.5 5.4 3.5 8.5s-1 5.9-3.5 8.5c-2.5-2.6-3.5-5.4-3.5-8.5s1-5.9 3.5-8.5z"/>',
+  dots: '<circle cx="12" cy="5.5" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="12" cy="18.5" r="1.2"/>',
+  newdir: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2.2h7.5A2.5 2.5 0 0 1 21 9.7v7.8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/><path d="M12 10.8v5.4M9.3 13.5h5.4"/>',
   trash: '<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5"/>'
 };
 const svg = (n) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${I[n] || ""}</svg>`;
@@ -602,23 +632,48 @@ async function copy(text, what) {
   }
   toast((what || "متن") + " کپی شد");
 }
+// The phone's back button closes the open sheet, then goes to the tab before. history.back() works
+// later, so changes to the history wait for the one before them.
+const nav = { pending: 0, queue: [], sheets: [] };
+function hist(fn) { nav.queue.push(fn); while (!nav.pending && nav.queue.length) nav.queue.shift()(); }
+window.addEventListener("popstate", () => {
+  if (nav.pending) { nav.pending--; if (nav.queue.length) hist(() => {}); return; }
+  const top = nav.sheets[nav.sheets.length - 1];
+  if (top) top(true);
+});
 function sheet(build) {
   const ov = h("div", { class: "overlay", role: "dialog", "aria-modal": "true" });
   const box = h("div", { class: "sheet" }, h("div", { class: "handle", "aria-hidden": "true" }));
   ov.append(box);
   const prev = document.activeElement;
   let closed = false;
-  const close = () => {
+  const close = (byBack) => {
     if (closed) return; closed = true;
     ov.remove(); document.removeEventListener("keydown", onKey);
-    if (prev && prev.focus) prev.focus({ preventScroll: true });
+    nav.sheets.splice(nav.sheets.indexOf(leave), 1);
+    if (byBack !== true) hist(() => { nav.pending++; history.back(); });
+    if (!nav.sheets.length) $$("body > header, body > main, body > nav").forEach((el) => { el.inert = false; });
+    if (prev && prev.focus && prev.isConnected) prev.focus({ preventScroll: true });
     if (box._onclose) box._onclose();
   };
-  const onKey = (e) => { if (e.key === "Escape") close(); };
-  ov.addEventListener("click", (e) => { if (e.target === ov) close(); });
+  // leaving without a button: ask first when something typed would be lost
+  const leave = async (byBack) => {
+    if (box._dirty && box._dirty()) {
+      if (byBack) hist(() => history.pushState({ sheet: 1 }, ""));
+      if (await confirmBox({ title: "تغییرها ذخیره نشده", text: "بدون ذخیره بسته شود؟", ok: "ببند", danger: true })) close();
+      return;
+    }
+    close(byBack);
+  };
+  const onKey = (e) => { if (e.key === "Escape" && nav.sheets[nav.sheets.length - 1] === leave) leave(); };
+  ov.addEventListener("click", (e) => { if (e.target === ov) leave(); });
   document.addEventListener("keydown", onKey);
   build(box, close);
+  const title = box.querySelector("h3"); if (title) ov.setAttribute("aria-label", title.textContent);
   document.body.append(ov);
+  nav.sheets.push(leave);
+  hist(() => history.pushState({ sheet: 1 }, ""));
+  $$("body > header, body > main, body > nav").forEach((el) => { el.inert = true; });
   const f = box.querySelector("input, textarea, button.pri, button"); if (f) f.focus({ preventScroll: true });
   return close;
 }
@@ -641,7 +696,7 @@ function confirmBox({ title, text, ok, danger, check }) {
 }
 
 /* ------------------------------------------------------------------ api */
-let dead = false;
+let dead = false, RO = false, lost = 0;     // RO: this key may only look; lost: failed refreshes in a row
 let SERVERS = [], HUB = null, CUR = store.get("on", "");
 const isHub = (name) => !name || (HUB && name === HUB);
 function withOn(path, on) {
@@ -659,6 +714,8 @@ async function api(path, opts) {
   }
   return r;
 }
+const errText = async (r) => { const t = (await r.text()).replace(/^error: /, "").trim(); return faErr(t || "خطای " + r.status, r.status); };
+const sq = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";      // one word for the shell
 async function apiJSON(path, opts) {
   const r = await api(path, opts);
   let data = null;
@@ -671,6 +728,12 @@ function faErr(msg, code) {
   if (/is offline|went offline/.test(msg)) return "این سرور الان آفلاین است؛ هر وقت به هاب برسد خودش وصل می‌شود";
   if (/did not answer within/.test(msg)) return "سرور دیر جواب داد؛ دستور آن‌جا ادامه دارد";
   if (code === 429) return "دستورهای در حال اجرا زیاد است؛ کمی صبر کن";
+  if (/read-only/.test(msg)) return "این کلید فقط‌خواندنی است";
+  if (/already exists/.test(msg)) return "این اسم از قبل هست؛ اسم دیگری بده";
+  if (/last key cannot/.test(msg)) return "این تنها کلید است و حذف نمی‌شود";
+  if (/no space/i.test(msg)) return "دیسک سرور پر است";
+  if (/permission denied/i.test(msg)) return "سرور اجازه نداد (Permission denied)";
+  if (/no such file/i.test(msg)) return "این مسیر پیدا نشد";
   return msg;
 }
 function fatal(kind) {
@@ -720,20 +783,33 @@ async function loadServers() {
   try {
     const d = await apiJSON("/servers?json=1");
     HUB = d.hub; SERVERS = d.servers;
+    lost = 0;
   } catch (e) {
-    if (!dead) { $("#srvpick-dot").className = "dot off"; }
+    if (!dead) {
+      $("#srvpick-dot").className = "dot off";
+      if (++lost > 1 || !SERVERS.length) {
+        $("#hero-title").textContent = "هاب جواب نمی‌دهد";
+        $("#hero-sub").textContent = "اینترنت یا VPN گوشی را چک کن. خودش مدام دوباره تلاش می‌کند.";
+      }
+    }
     return false;
   }
   if (CUR && !SERVERS.some((s) => s.name === CUR && !s.joining)) { CUR = ""; store.set("on", ""); }
-  renderPicker(); renderServerGrid(); renderHero(); fillServerSelect();
+  const sig = JSON.stringify([CUR, RO, SERVERS.map((s) => [s.name, stateOf(s), s.os, s.version, s.note, s.update_waiting])]);
+  if (sig !== drawn) { drawn = sig; renderPicker(); renderServerGrid(); fillServerSelect(); }
+  renderHero();
   return true;
 }
+let drawn = "";
+const hubVersion = () => (SERVERS.find((s) => s.self) || {}).version;
+const isOld = (s) => !s.self && s.online && s.version && hubVersion() && s.version !== hubVersion();
 function renderPicker() {
   const s = curServer(); if (!s) return;
   $("#srvpick-name").textContent = s.name;
   $("#srvpick-dot").className = "dot " + stateOf(s)[0];
   $("#srvpick").setAttribute("aria-label", "سرور فعلی: " + s.name + " (" + stateOf(s)[1] + ")، تغییر سرور");
-  $("#t-on").textContent = "روی " + s.name; $("#f-on").textContent = s.name;
+  $("#t-on").textContent = s.name + ":" + termDir(); $("#f-on").textContent = s.name;
+  $("#t-all-row").hidden = SERVERS.filter((x) => x.self || x.online).length < 2;
 }
 function selectServer(name) {
   const s = SERVERS.find((x) => x.name === name);
@@ -756,10 +832,12 @@ function renderServerGrid() {
       h("div", { class: "m", text: label }),
       h("div", { class: "m ltr", style: "text-align:right", text: s.os || (s.joining ? "دستور اتصال ساخته شده" : "") }));
     if (s.self) b.append(h("span", { class: "pill acc role", text: "هاب" }));
+    if (isOld(s)) b.append(h("span", { class: "pill warn tag", text: "نسخه‌ی قدیمی" }));
+    else if (s.update_waiting) b.append(h("span", { class: "pill warn tag", text: "منتظر به‌روزرسانی" }));
     b.onclick = () => serverSheet(s);
     g.append(b);
   }
-  const add = h("button", { class: "card srv add" }); btnLabel(add, "plus", "افزودن سرور");
+  const add = h("button", { class: "card srv add rw" }); btnLabel(add, "plus", "افزودن سرور");
   add.onclick = () => addServerSheet();
   g.append(add);
 }
@@ -773,6 +851,7 @@ function renderHero() {
     : "ایجنت روی همین سرور کار می‌کند. سرور دیگری داری؟ وصلش کن.";
   const chips = $("#hero-chips"); chips.innerHTML = "";
   chips.append(h("span", { class: "pill" }, h("i", { class: "dot on" }), fa(online + 1) + " از " + fa(nodes.length + 1) + " آنلاین"));
+  if (RO) chips.append(h("span", { class: "pill" }, h("span", { icon: "eye" }), "فقط‌خواندنی"));
   if (STATS0) chips.append(h("span", { class: "pill" }, h("span", { icon: "key" }), STATS0.expires ? "اعتبار کلید: " + until(STATS0.expires * 1000) : "کلید بدون انقضا"));
 }
 function serverSheet(s) {
@@ -785,8 +864,9 @@ function serverSheet(s) {
       ["روشن از", s.uptime_s ? duration(s.uptime_s) : null], ["نسخه", s.version ? "FATLLM " + s.version : null]];
     for (const [k, v] of rows) if (v) kv.append(h("dt", { text: k }), h("dd", { text: v }));
     box.append(kv);
-    if (!s.self && !s.online && !s.joining) box.append(h("div", { class: "note warn small", text: "این سرور به هاب نمی‌رسد. خودش مدام تلاش می‌کند؛ اگر طولانی شد، روی آن سرور «fatllm status» را بزن." }));
-    if (s.joining) box.append(h("div", { class: "note small", text: "دستور اتصال ساخته شده ولی هنوز روی آن سرور اجرا نشده (تا ۲ ساعت معتبر است)." }));
+    if (!s.self && !s.online && !s.joining) box.append(h("div", { class: "note warn small", text: "این سرور به هاب نمی‌رسد. خودش مدام از همه‌ی راه‌ها تلاش می‌کند؛ اگر طولانی شد، روی آن سرور «fatllm doctor» را بزن تا علتش را بگوید." + (s.update_waiting ? " نسخه‌ی تازه را هم وقتی برگردد می‌گیرد." : "") }));
+    if (s.note) box.append(h("div", { class: "note warn small ltr", text: s.note }));
+    if (s.joining) box.append(h("div", { class: "note small", text: "دستور اتصال ساخته شده ولی هنوز روی آن سرور اجرا نشده" + (s.expires ? " (اعتبارش: " + until(s.expires * 1000) + ")." : ".") }));
     const acts = h("div", { class: "acts" });
     const cur = curServer();
     if (!s.joining && !(cur && cur.name === s.name)) {
@@ -794,15 +874,31 @@ function serverSheet(s) {
       acts.append(use);
     }
     if (!s.self && s.online) {
-      const t = h("button", { class: "btn", onclick: () => { close(); selectServer(s.name); go("term"); } }); btnLabel(t, "term", "ترمینال");
+      const t = h("button", { class: "btn rw", onclick: () => { close(); selectServer(s.name); go("term"); } }); btnLabel(t, "term", "ترمینال");
       acts.append(t);
     }
+    if (!s.joining && (s.self || s.online)) {
+      const d = h("button", { class: "btn", onclick: () => { close(); doctorSheet(s.self ? "" : s.name, s.name); } }); btnLabel(d, "shield", "بررسی سلامت");
+      acts.append(d);
+    }
+    if (isOld(s)) {
+      const u = h("button", { class: "btn rw" }); btnLabel(u, "download", "به‌روزرسانی");
+      u.onclick = async () => {
+        u.disabled = true;
+        try {
+          const r = (await post("/admin/servers/update", { name: s.name })).servers[s.name];
+          toast(r === "updated" ? s.name + " دارد به‌روز می‌شود" : r === "offline" ? "آفلاین است؛ وقتی برگردد به‌روز می‌شود" : String(r));
+          close(); setTimeout(loadServers, 4000);
+        } catch (e) { toast(e.message); u.disabled = false; }
+      };
+      acts.append(u);
+    }
     if (s.joining) {
-      const again = h("button", { class: "btn pri", onclick: () => { close(); addServerSheet(s.name); } }); btnLabel(again, "plug", "دستور اتصال");
+      const again = h("button", { class: "btn pri rw", onclick: () => { close(); addServerSheet(s.name); } }); btnLabel(again, "plug", "دستور اتصال");
       acts.append(again);
     }
     if (!s.self) {
-      const rm = h("button", { class: "btn danger" }); btnLabel(rm, "trash", "حذف");
+      const rm = h("button", { class: "btn danger rw" }); btnLabel(rm, "trash", "حذف");
       rm.onclick = async () => {
         close();
         const c = await confirmBox({ title: "حذف «" + s.name + "»؟", text: "دسترسی ایجنت به این سرور همین الان قطع می‌شود.", ok: "حذف", danger: true,
@@ -831,6 +927,16 @@ function addServerSheet(preset) {
     const err = h("div", { class: "err", role: "alert" });
     box.append(h("label", { class: "lbl", for: "as-name", text: "یک اسم کوتاه برایش" }), inp,
       h("div", { class: "help", id: "as-help", text: "حروف انگلیسی، عدد، - و _ ؛ مثل iran یا de-1. ایجنت با همین اسم صدایش می‌زند." }), err);
+    let ttl = "2h";
+    const segs = h("div", { class: "seg", role: "group", "aria-label": "مهلت چسباندن دستور" });
+    for (const [v, t] of [["2h", "۲ ساعت"], ["24h", "۱ روز"], ["7d", "۷ روز"]]) {
+      const b = h("button", { "aria-pressed": String(v === ttl), text: t });
+      b.onclick = () => { ttl = v; $$("button", segs).forEach((x) => x.setAttribute("aria-pressed", String(x === b))); };
+      segs.append(b);
+    }
+    const wait = h("div", {}, h("div", { class: "lbl", style: "font-weight:700;font-size:14px;margin:14px 2px 6px", text: "تا کی دستور را می‌چسبانی؟" }), segs,
+      h("div", { class: "help", text: "این فقط مهلت چسباندن است؛ خود اتصال هیچ‌وقت منقضی نمی‌شود." }));
+    box.append(wait);
     const go2 = h("button", { class: "btn pri block" }); btnLabel(go2, "plug", "ساختن دستور اتصال");
     const result = h("div");
     box.append(h("div", { class: "acts" }, go2), result);
@@ -841,17 +947,17 @@ function addServerSheet(preset) {
       if (name === HUB) { err.textContent = "این اسم خود هاب است؛ اسم دیگری بده."; return; }
       go2.disabled = true;
       let r;
-      try { r = await post("/admin/servers", { name }); }
+      try { r = await post("/admin/servers", { name, for: ttl }); }
       catch (e) { err.textContent = e.message; go2.disabled = false; return; }
-      inp.disabled = true; go2.hidden = true;
+      inp.disabled = true; go2.hidden = true; wait.hidden = true;
       const status = h("div", { class: "note row", role: "status" }, h("span", { class: "spin" }), h("span", { text: "منتظر اتصال " + name + "…" }));
       result.append(
         h("ol", { class: "steps" },
-          h("li", { text: "با SSH و کاربر root وارد آن سرور شو." }),
+          h("li", {}, "با SSH و کاربر root وارد آن سرور شو. (root نیستی؟ اول ", h("span", { class: "ltr mono", text: "sudo -i" }), ")"),
           h("li", { text: "این یک خط را کپی کن، آن‌جا بچسبان و Enter بزن:" })),
-        h("div", { class: "keybox", style: "margin-top:8px" }, h("code", { text: r.command }),
-          h("button", { class: "ibtn", "aria-label": "کپی دستور", icon: "copy", onclick: () => copy(r.command, "دستور اتصال") })),
-        h("p", { class: "help", text: "یک بار مصرف است و تا ۲ ساعت کار می‌کند. چیزی نپرسد؛ همه‌چیز خودکار است." }),
+        h("div", { class: "keybox", style: "margin-top:8px" }, h("code", { text: r.command, style: "max-height:7.6em;overflow:auto", tabindex: "0", "aria-label": "دستور اتصال" })),
+        h("div", { class: "acts" }, btnLabel(h("button", { class: "btn pri block", onclick: () => copy(r.command, "دستور اتصال") }), "copy", "کپی دستور")),
+        h("p", { class: "help", text: "یک بار مصرف است و تا " + when(r.expires * 1000) + " کار می‌کند. چیزی نمی‌پرسد؛ همه‌چیز خودکار است." }),
         status);
       poll = setInterval(async () => {
         try {
@@ -882,11 +988,11 @@ $("#srvpick").onclick = () => sheet((box, close) => {
       h("div", { class: "grow" }, h("div", { class: "row" }, h("i", { class: "dot " + st }), h("span", { class: "t ltr", text: s.name })),
         h("div", { class: "m", text: label + (s.os ? " · " + s.os : "") })),
       cur && cur.name === s.name ? h("span", { icon: "check", style: "color:var(--acc-l)" }) : null);
-    const act = () => { if (s.joining) { close(); addServerSheet(s.name); return; } close(); selectServer(s.name); };
+    const act = () => { if (s.joining) { if (!RO) { close(); addServerSheet(s.name); } return; } close(); selectServer(s.name); };
     li.onclick = act; li.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); act(); } };
     ul.append(li);
   }
-  const add = h("button", { class: "btn block", onclick: () => { close(); addServerSheet(); } }); btnLabel(add, "plus", "افزودن سرور");
+  const add = h("button", { class: "btn block rw", onclick: () => { close(); addServerSheet(); } }); btnLabel(add, "plus", "افزودن سرور");
   box.append(ul, h("div", { class: "acts" }, add));
 });
 function fillServerSelect() {
@@ -905,9 +1011,10 @@ $$("#tabs button").forEach((b) => {
 });
 let view = "";
 function go(v, anchor) {
-  if (!TABS[v]) v = "home";
-  if (location.hash !== "#" + v) history.replaceState(null, "", "#" + v);
+  if (!TABS[v] || (RO && v === "term")) v = "home";
+  const first = !view;
   view = v;
+  hist(() => { if (location.hash !== "#" + v) history[first ? "replaceState" : "pushState"](null, "", "#" + v); });
   $$(".view").forEach((s) => { s.hidden = s.id !== "v-" + v; });
   $$("#tabs button").forEach((b) => { if (b.dataset.v === v) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); });
   if (anchor) { const el = document.getElementById(anchor); if (el) setTimeout(() => el.scrollIntoView({ behavior: "smooth", block: "start" }), 50); }
@@ -918,10 +1025,11 @@ function go(v, anchor) {
   if (v === "settings") renderSettings();
   if (v === "term") setTimeout(() => $("#t-cmd").focus({ preventScroll: true }), 80);
 }
-window.addEventListener("hashchange", () => { const v = location.hash.slice(1); if (v && v !== view) go(v); });
+window.addEventListener("hashchange", () => { const v = location.hash.slice(1); if (v && v !== view && !nav.pending) go(v); });
 
 /* ------------------------------------------------------------------ home */
 let stats = null, STATS0 = null;   // STATS0: the hub's own stats (key expiry etc.)
+function setHub(s) { STATS0 = s; RO = !!s.ro; document.documentElement.classList.toggle("ro", RO); }
 function dial(el, pct, label, sub) {
   const r = 34, c = 2 * Math.PI * r, p = Math.max(0, Math.min(100, pct || 0));
   const color = pct == null ? "var(--line2)" : p < 60 ? "url(#dg)" : p < 85 ? "var(--warn)" : "var(--bad)";
@@ -955,7 +1063,7 @@ async function loadStats() {
     return;
   }
   stats = s;
-  if (isHub(CUR)) { STATS0 = s; renderHero(); }
+  if (isHub(CUR)) { setHub(s); renderHero(); }
   const load1 = s.load && s.load.length ? s.load[0] : null;
   dial($("#r-cpu"), load1 == null ? null : load1 / s.cpus * 100, "پردازنده", fa(s.cpus) + " هسته");
   const memUsed = s.mem_total && s.mem_available != null ? s.mem_total - s.mem_available : null;
@@ -1000,13 +1108,26 @@ ico($("#logo"), "logo"); ico($("#logo2"), "logo"); ico($("#srvpick-chev"), "chev
 const out = $("#t-out");
 btnLabel($("#t-run"), "play", "اجرا");
 btnLabel($("#t-stop"), "stop", "توقف");
-ico($("#t-clear"), "x");
-let busy = false, curJob = null, curJobOn = "";
+ico($("#t-clear"), "x"); ico($("#t-copy"), "copy");
+let busy = false, shown = 0;
+const running = new Map();          // job id -> {on, name, cmd}: what this panel waits for
+const keepRunning = () => store.set("running", [...running].map(([id, j]) => Object.assign({ id, t: Date.now() }, j)));
+const termDir = (name) => store.get("cwd:" + (name || (curServer() || {}).name || ""), "") || "~";
 function termAppend(node) {
   const dim = out.querySelector(":scope > .dim"); if (dim && out.children.length === 1) dim.remove();
   out.append(node);
-  while (out.textContent.length > 400000 && out.firstChild) out.firstChild.remove();
   out.scrollTop = out.scrollHeight;
+}
+// Text for one command's block. Follows the end only when the reader is at the end; drops the
+// oldest output when a lot has been shown.
+function termText(block, text) {
+  if (!text) return;
+  const atEnd = out.scrollHeight - out.scrollTop - out.clientHeight < 60;
+  text = stripAnsi(text).replace(/\r+\n/g, "\n").replace(/[^\n]*\r/g, "");       // a progress bar: its last state
+  block.append(text); shown += text.length;
+  while (shown > 400000 && out.childNodes.length > 1) { shown -= out.firstChild.textContent.length; out.firstChild.remove(); }
+  while (shown > 800000 && block.childNodes.length > 1) { shown -= block.firstChild.textContent.length; block.firstChild.remove(); }
+  if (atEnd) out.scrollTop = out.scrollHeight;
 }
 function setRunning(on) {
   busy = on;
@@ -1029,57 +1150,65 @@ function renderHist() {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Ask again on a dropped connection or a 502/503/504; the job id keeps it from running twice.
-async function steady(fn, tries = 6) {
+async function steady(fn, say, tries = 8) {
   let delay = 1500;
   for (let i = 0; ; i++) {
     try { return await fn(); }
     catch (e) {
       const transient = /اتصال|آفلاین|دیر جواب|خطای 50[234]/.test(e.message);
       if (!transient || i >= tries) throw e;
-      termAppend(h("div", { class: "dim", text: "… اتصال لحظه‌ای قطع شد؛ دوباره می‌پرسم\n" }));
+      if (say && i === 1) say("… اتصال قطع شد؛ دوباره می‌پرسم");
       await sleep(delay); delay = Math.min(delay * 2, 15000);
     }
   }
 }
-// Run one command on one server (on="" = hub), streaming into the terminal. Returns the exit code.
-async function runOne(cmd, on, name) {
-  termAppend(h("div", { class: "p" }, h("span", { class: "on", text: (name || HUB || "") + " " }), "# " + cmd));
-  const block = h("span"); termAppend(block);
-  const add = (t) => { if (t) { block.append(stripAnsi(t)); out.scrollTop = out.scrollHeight; } };
-  const id = rid();
-  curJob = id; curJobOn = on;
+// Run one command on one server (on="" = hub) in a block of its own; again: {id} = look at a job that
+// was started before (the page was closed meanwhile). Returns the exit code.
+async function runOne(cmd, on, name, again) {
+  const box = h("div", { class: "job" }), block = h("span"), id = again ? again.id : rid();
+  const line = (cls, text) => { const el = h("div", { class: cls, text }); box.append(el); if (out.lastChild === box) out.scrollTop = out.scrollHeight; };
+  const cwd = store.get("cwd:" + name, "");
+  box.append(h("div", { class: "p" }, h("span", { class: "on", text: name + ":" + (cwd || "~") }), " # " + cmd), block);
+  termAppend(box);
+  running.set(id, { on, name, cmd }); keepRunning();
+  // each command is a shell of its own: "cd" alone is remembered here, for the next ones
+  const cd = /^cd(\s+[^;&|<>]+)?$/.test(cmd);
   try {
-    let j = await steady(() => post("/run" + (on ? "?on=" + enc(on) : ""), { cmd, wait: 2, id, on: on || undefined }));
-    add(j.output);
-    let off = j.next_offset;
+    let j = again
+      ? await steady(() => apiJSON(withOn("/job/" + id + "?json=1&wait=0&offset=0", on)), (t) => line("dim", t))
+      : await steady(() => post("/run" + (on ? "?on=" + enc(on) : ""), { cmd: cd ? cmd + " && pwd" : cmd, cwd: cwd || undefined, wait: 2, id, on: on || undefined }), (t) => line("dim", t));
+    let text = j.output; termText(block, j.output);
     while (!j.done && j.done !== null) {
-      j = await steady(() => apiJSON(withOn("/job/" + id + "?json=1&wait=8&offset=" + off, on)));
-      add(j.output); off = j.next_offset;
+      const off = j.next_offset;
+      j = await steady(() => apiJSON(withOn("/job/" + id + "?json=1&wait=8&offset=" + off, on)), (t) => line("dim", t));
+      termText(block, j.output);
+      if (cd) text += j.output;
     }
-    if (j.done === null) { termAppend(h("div", { class: "dim", text: "\n(وضعیت پایان معلوم نیست: سرویس ری‌استارت شد)\n" })); return 2; }
+    if (j.done === null) { line("dim", "(وضعیت پایان معلوم نیست: سرور ری‌استارت شد)"); return 2; }
     const ok = j.exit_code === 0;
-    termAppend(h("div", { class: ok ? "e0" : "e1",
-      text: (block.textContent && !block.textContent.endsWith("\n") ? "\n" : "") +
-        (ok ? "✓ " : "✗ ") + "exit " + j.exit_code + (j.killed ? " (stopped)" : "") + " · " + j.seconds + "s\n" }));
+    if (cd && ok) { const dir = text.trim().split("\n").pop(); if (dir.startsWith("/")) { store.set("cwd:" + name, dir); renderPicker(); } }
+    line(ok ? "e0" : "e1", (ok ? "✓ " : "✗ ") + "exit " + j.exit_code + (j.killed ? " (stopped)" : "") + " · " + j.seconds + "s");
     return j.exit_code || 0;
   } catch (e) {
-    termAppend(h("div", { class: "e1", text: "\n✗ " + (name ? name + ": " : "") + (e.message || "اتصال قطع شد") + "\n" }));
+    if (cwd && /directory|cwd/i.test(e.message)) { store.set("cwd:" + name, ""); renderPicker(); }     // that folder is gone
+    line("e1", "✗ " + (e.message || "اتصال قطع شد"));
     return 2;
   } finally {
-    curJob = null;
+    running.delete(id); keepRunning();
   }
 }
 async function runCmd(cmd) {
   cmd = (cmd || "").trim();
   if (!cmd || busy) return;
+  if (cmd === "clear") { $("#t-clear").click(); return; }
   const fleet = $("#t-all").checked;
   setRunning(true);
   pushHist(cmd);
   try {
     if (fleet) {
       const online = SERVERS.filter((x) => x.self || x.online);
-      if (!online.length) { termAppend(h("div", { class: "e1", text: "\n✗ هیچ سروری آنلاین نیست\n" })); return; }
-      for (const x of online) await runOne(cmd, x.self ? "" : x.name, x.name);
+      if (!online.length) { termAppend(h("div", { class: "e1", text: "✗ هیچ سروری آنلاین نیست" })); return; }
+      await Promise.all(online.map((x) => runOne(cmd, x.self ? "" : x.name, x.name)));
     } else {
       const s = curServer();
       await runOne(cmd, isHub(CUR) ? "" : CUR, s ? s.name : "");
@@ -1089,36 +1218,63 @@ async function runCmd(cmd) {
     if (view === "home") loadStats();
   }
 }
-$("#t-run").onclick = () => { const c = $("#t-cmd").value; runCmd(c); $("#t-cmd").value = ""; };
-$("#t-cmd").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $("#t-run").click(); } });
+$("#t-run").onclick = () => { const c = $("#t-cmd").value; $("#t-cmd").value = ""; histAt = -1; runCmd(c); };
+let histAt = -1;
+$("#t-cmd").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $("#t-run").click(); return; }
+  const old = store.get("hist", []), box = $("#t-cmd");      // up and down: the commands before
+  if ((e.key === "ArrowUp" && (box.value === "" || box.value === old[histAt])) || (e.key === "ArrowDown" && histAt >= 0 && box.value === old[histAt])) {
+    e.preventDefault();
+    histAt = Math.max(-1, Math.min(old.length - 1, histAt + (e.key === "ArrowUp" ? 1 : -1)));
+    box.value = histAt < 0 ? "" : old[histAt];
+  }
+});
 $("#t-stop").onclick = async () => {
-  if (!curJob) return;
-  try { await post(withOn("/job/" + curJob + "/kill?json=1", curJobOn)); toast("دستور متوقف شد"); } catch (e) { toast(e.message); }
+  for (const [id, j] of [...running]) {
+    try { await post(withOn("/job/" + id + "/kill?json=1", j.on)); toast("دستور متوقف شد"); } catch (e) { toast(e.message); }
+  }
 };
-$("#t-clear").onclick = () => { out.replaceChildren(h("div", { class: "dim", text: "صفحه پاک شد." })); };
+$("#t-copy").onclick = () => copy(getSelection().toString() || out.innerText.trim(), "خروجی");
+$("#t-clear").onclick = () => {     // what still runs stays
+  if (busy) { [...out.children].slice(0, -running.size).forEach((x) => x.remove()); return; }
+  shown = 0; out.replaceChildren(h("div", { class: "dim", text: "صفحه پاک شد." }));
+};
+// Commands that were running when the page was closed (phones close pages in the background).
+async function resumeJobs() {
+  const old = store.get("running", []).filter((j) => Date.now() - j.t < 86400000 && (!j.on || SERVERS.some((s) => s.name === j.on)));
+  store.set("running", []);
+  if (!old.length || RO) return;
+  setRunning(true);
+  await Promise.all(old.map((j) => runOne(j.cmd, j.on, j.name, { id: j.id })));
+  setRunning(false);
+}
 renderHist();
 
 /* ------------------------------------------------------------------ files */
 let filesLoaded = false, cwd = "/root";
 ico($("#f-up"), "up"); ico($("#f-go"), "go");
-btnLabel($("#f-upload"), "upload", "آپلود"); btnLabel($("#f-refresh"), "refresh", "تازه کن");
+btnLabel($("#f-upload"), "upload", "آپلود"); btnLabel($("#f-new"), "newdir", "پوشه / فایل تازه"); ico($("#f-refresh"), "refresh");
+let entries = [];
 const joinPath = (d, n) => (d.endsWith("/") ? d : d + "/") + n;
+let openTurn = 0;
 async function openPath(path) {
   path = (path || "/").trim() || "/";
   const list = $("#f-list");
   list.replaceChildren(h("li", { class: "empty" }, h("span", { class: "spin" })));
-  let r;
-  try { r = await api(withOn("/file?json=1&path=" + enc(path))); }
+  const turn = ++openTurn; let r;
+  try { r = await api(withOn("/file?json=1&path=" + enc(path)), { headers: { Range: "bytes=0-" } }); }
   catch (e) { list.replaceChildren(h("li", { class: "empty", text: e.message })); return; }
+  if (turn !== openTurn) { try { r.body && r.body.cancel(); } catch (e) { /* ignore */ } return; }     // another folder was tapped meanwhile
   const type = r.headers.get("content-type") || "";
   if (r.ok && !type.includes("json")) {  // a file: show its folder, then the file
+    try { r.body && r.body.cancel(); } catch (e) { /* ignore */ }
     const dir = path.replace(/\/[^/]*$/, "") || "/";
     await openPath(dir); viewFile(path, null); return;
   }
   let d = null; try { d = await r.json(); } catch (e) { /* ignore */ }
   if (!r.ok) { list.replaceChildren(h("li", { class: "empty", text: faErr((d && d.error) || "این مسیر پیدا نشد", r.status) })); return; }
-  filesLoaded = true; cwd = d.path; store.set("path:" + (CUR || HUB), cwd); $("#f-path").value = cwd;
-  list.innerHTML = "";
+  filesLoaded = true; cwd = d.path; store.set("path:" + (CUR || HUB), cwd); if (document.activeElement !== $("#f-path")) $("#f-path").value = cwd;
+  list.innerHTML = ""; entries = d.entries;
   if (!d.entries.length) list.append(h("li", { class: "empty" }, h("span", { icon: "folder" }), "این پوشه خالی است"));
   for (const e of d.entries) {
     const full = joinPath(d.path, e.name);
@@ -1127,35 +1283,108 @@ async function openPath(path) {
       h("div", { class: "ico " + (e.dir ? "dir" : "file"), icon: e.link ? "link" : e.dir ? "folder" : "file" }),
       h("div", { class: "grow" },
         h("div", { class: "t ltr", style: "text-align:right", text: e.name }),
-        h("div", { class: "m" }, meta, h("span", { class: "ltr", text: e.mode }))));
+        h("div", { class: "m" }, meta, h("span", { class: "ltr", text: e.mode }))),
+      h("button", { class: "more", icon: "dots", "aria-label": "کارهای " + e.name, onclick: (ev) => { ev.stopPropagation(); fileMenu(full, e); } }));
     const act = () => e.dir ? openPath(full) : viewFile(full, e.size);
-    li.onclick = act; li.onkeydown = (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); act(); } };
+    li.onclick = act; li.onkeydown = (ev) => { if (ev.target === li && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); act(); } };
     list.append(li);
   }
   if (d.truncated) list.append(h("li", { class: "empty small", text: "فقط بخشی از فایل‌ها نشان داده شد." }));
 }
 $("#f-go").onclick = () => openPath($("#f-path").value);
-$("#f-path").addEventListener("keydown", (e) => { if (e.key === "Enter") openPath($("#f-path").value); });
+$("#f-path").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.target.blur(); openPath(e.target.value); } });
 $("#f-up").onclick = () => openPath(cwd.replace(/\/[^/]+\/?$/, "") || "/");
 $("#f-refresh").onclick = () => openPath(cwd);
 $("#f-upload").onclick = () => $("#f-file").click();
+// A short command behind a button (rename, delete, ...): throws with its message when it fails.
+async function quick(cmd) {
+  let j = await post(withOn("/run"), { cmd, wait: 30, id: rid() });
+  while (j.done === false) j = await apiJSON(withOn("/job/" + j.job + "?json=1&wait=20&offset=" + j.next_offset));
+  if (j.exit_code !== 0) throw new Error(faErr(stripAnsi(j.output || "").trim().split("\n").pop() || "انجام نشد"));
+  return j.output;
+}
+function askName(title, value, ok, build) {      // one name in a sheet; build(name) does the work and may throw
+  sheet((box, close) => {
+    const inp = h("input", { class: "in ltr", id: "fn-name", spellcheck: "false", autocapitalize: "off", autocomplete: "off" }); inp.value = value || "";
+    const err = h("div", { class: "err", role: "alert" }), go3 = h("div", { class: "acts" });
+    box.append(h("h3", { text: title }), h("label", { class: "lbl", for: "fn-name", text: "اسم" }), inp, err, go3);
+    const act = async (b, fn) => {
+      const name = inp.value.trim(); err.textContent = "";
+      if (!name || name.includes("/") || name === "." || name === "..") { err.textContent = "یک اسم بدون / بنویس."; inp.focus(); return; }
+      if (name !== value && entries.some((e) => e.name === name)) { err.textContent = "این اسم این‌جا هست."; inp.focus(); return; }
+      b.disabled = true;
+      try { await fn(name); close(); } catch (e) { err.textContent = e.message; b.disabled = false; }
+    };
+    for (const [label, fn, pri] of ok) { const b = h("button", { class: "btn" + (pri ? " pri" : ""), text: label }); b.onclick = () => act(b, fn); go3.append(b); }
+    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") go3.firstChild.click(); });
+  });
+}
+$("#f-new").onclick = () => askName("پوشه یا فایل تازه", "", [
+  ["ساختن پوشه", async (n) => { await quick("mkdir -- " + sq(joinPath(cwd, n))); openPath(cwd); }, true],
+  ["ساختن فایل متنی", async (n) => {
+    const r = await api(withOn("/file?path=" + enc(joinPath(cwd, n))), { method: "PUT", body: "" });
+    if (!r.ok) throw new Error(await errText(r));
+    openPath(cwd); viewFile(joinPath(cwd, n), 0, true);
+  }]]);
+// The server's own folders: deleting one of these breaks the system.
+const SYSTEM = /^\/(bin|boot|dev|etc|home|lib\w*|media|mnt|opt|proc|root|run|sbin|srv|sys|tmp|usr|var)?(\/(bin|sbin|lib\w*|local|share|log|spool|systemd|ssh|\.ssh))?$/;
+function fileMenu(full, e) {
+  sheet((box, close) => {
+    box.append(h("h3", { class: "ltr", style: "text-align:right;overflow-wrap:anywhere", text: e.name }), h("p", { class: "ltr small", style: "text-align:right;overflow-wrap:anywhere", text: full }));
+    const menu = h("div", { class: "menu" });
+    const add = (icon, label, fn, cls) => { const b = h("button", { class: "btn " + (cls || ""), onclick: () => { close(); fn(); } }); btnLabel(b, icon, label); menu.append(b); };
+    add(e.dir ? "folder" : "eye", e.dir ? "باز کردن" : "دیدن و ویرایش", () => e.dir ? openPath(full) : viewFile(full, e.size));
+    if (!e.dir) add("download", "دانلود", () => download(full));
+    add("copy", "کپی مسیر", () => copy(full, "مسیر"));
+    if (!RO && !SYSTEM.test(full)) {
+      add("edit", "تغییر اسم", () => askName("تغییر اسم", e.name, [["ذخیره", async (n) => {
+        if (n === e.name) return;
+        const to = sq(joinPath(cwd, n));
+        await quick("if [ -e " + to + " ] || [ -L " + to + " ]; then echo 'already exists'; exit 1; fi; mv -T -- " + sq(full) + " " + to);
+        openPath(cwd);
+      }, true]]));
+      add("trash", "حذف", async () => {
+        if (!await confirmBox({ title: "حذف «" + e.name + "»؟", text: (e.dir && !e.link ? "پوشه با همه‌ی چیزهای داخلش پاک می‌شود. " : "") + "برگشت ندارد.", ok: "حذف", danger: true })) return;
+        try { await quick("rm -rf --one-file-system -- " + sq(full)); toast("حذف شد"); } catch (x) { toast(x.message); }
+        openPath(cwd);
+      }, "danger");
+    }
+    box.append(menu);
+  });
+}
+function put(url, body, progress) {      // XMLHttpRequest: fetch cannot tell how much has been sent
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open("PUT", BASE + url);
+    x.upload.onprogress = (e) => { if (e.lengthComputable) progress(e.loaded / e.total); };
+    x.onload = () => x.status < 300 ? resolve() : reject(new Error(faErr(x.responseText.replace(/^error: /, "").trim() || "خطای " + x.status, x.status)));
+    x.onerror = () => reject(new Error("اتصال قطع شد"));
+    x.send(body);
+  });
+}
 $("#f-file").onchange = async (ev) => {
-  const files = [...ev.target.files]; ev.target.value = "";
-  for (const f of files) {
-    toast("در حال آپلود " + f.name + " …");
-    try {
-      const r = await api(withOn("/file?path=" + enc(joinPath(cwd, f.name))), { method: "PUT", body: f });
-      if (!r.ok) throw new Error(await r.text());
-      toast(f.name + " آپلود شد");
-    } catch (e) { toast("آپلود " + f.name + " نشد"); }
+  const files = [...ev.target.files], dir = cwd, url = (n) => withOn("/file?path=" + enc(joinPath(dir, n))); ev.target.value = "";
+  const same = files.filter((f) => entries.some((e) => e.name === f.name));
+  if (same.length && !await confirmBox({ title: "جایگزین شود؟", text: same.map((f) => f.name).join("، ") + " این‌جا هست.", ok: "جایگزین کن" })) return;
+  const box = $("#f-prog"), bar = $(".bar i", box), failed = [];
+  box.hidden = false; $("#f-upload").disabled = true;
+  for (const [i, f] of files.entries()) {
+    const label = (p) => { $("span", box).textContent = (files.length > 1 ? fa(i + 1) + " از " + fa(files.length) + " · " : "") + f.name + " · " + fa(Math.round(p * 100)) + "٪"; bar.style.transform = "scaleX(" + p + ")"; };
+    label(0);
+    for (let n = 0; ; n++) {
+      try { await put(url(f.name), f, label); break; }
+      catch (e) { if (n < 2 && /اتصال/.test(e.message)) { await sleep(2000); continue; } failed.push(f.name + ": " + e.message); break; }
+    }
   }
-  openPath(cwd);
+  box.hidden = true; $("#f-upload").disabled = false;
+  toast(failed.length ? "آپلود نشد: " + failed[0] : files.length > 1 ? fa(files.length) + " فایل آپلود شد" : files[0].name + " آپلود شد");
+  if (view === "files" && cwd === dir) openPath(cwd);
 };
 function download(path) {
   const a = h("a", { href: BASE + withOn("/file?download=1&path=" + enc(path)), download: path.split("/").pop() });
   document.body.append(a); a.click(); a.remove();
 }
-function viewFile(path, size) {
+function viewFile(path, size, editNow) {
   const name = path.split("/").pop();
   sheet(async (box, close) => {
     const body = h("div", {}, h("div", { class: "empty" }, h("span", { class: "spin" })));
@@ -1171,7 +1400,7 @@ function viewFile(path, size) {
     let buf;
     try {
       const r = await api(withOn("/file?path=" + enc(path)));
-      if (!r.ok) throw new Error(await r.text());
+      if (!r.ok) throw new Error(await errText(r));
       const len = Number(r.headers.get("content-length") || 0);   // guard even when size is unknown (typed path)
       if (len > 2 * 1024 * 1024) {
         try { r.body && r.body.cancel(); } catch (e2) { /* ignore */ }
@@ -1184,23 +1413,31 @@ function viewFile(path, size) {
       body.replaceChildren(h("div", { class: "note", text: "فایل باینری است (" + bytes(buf.length) + ")." }));
       acts.append(dl, cl); return;
     }
-    const text = new TextDecoder("utf-8").decode(buf);
-    body.replaceChildren(h("pre", { text }));
+    let text, exact = true;
+    try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buf); }
+    catch (e) { exact = false; text = new TextDecoder("utf-8").decode(buf); }
+    body.replaceChildren(text ? h("pre", { text }) : h("div", { class: "note", text: "این فایل خالی است." }));
+    if (!exact) body.append(h("div", { class: "note warn small", text: "متن این فایل UTF-8 نیست؛ برای خراب نشدنش این‌جا ویرایش نمی‌شود." }));
+    if (!exact || RO) { acts.append(dl, cl); return; }
+    const crlf = /\r\n/.test(text) && !/(^|[^\r])\n/.test(text);      // Windows line ends stay as they are
     const ed = h("button", { class: "btn pri" }); btnLabel(ed, "edit", "ویرایش");
     ed.onclick = () => {
       const ta = h("textarea", { class: "in edit", spellcheck: "false", "aria-label": "متن فایل" }); ta.value = text;
-      body.replaceChildren(ta); ta.focus();
+      const was = ta.value;
+      box._dirty = () => ta.value !== was;
+      body.replaceChildren(ta); ta.focus(); ta.setSelectionRange(0, 0);
       btnLabel(ed, "check", "ذخیره");
       ed.onclick = async () => {
         ed.disabled = true;
         try {
-          const r = await api(withOn("/file?path=" + enc(path)), { method: "PUT", body: ta.value });
-          if (!r.ok) throw new Error(await r.text());
+          const r = await api(withOn("/file?path=" + enc(path)), { method: "PUT", body: crlf ? ta.value.replace(/\n/g, "\r\n") : ta.value });
+          if (!r.ok) throw new Error(await errText(r));
           toast("ذخیره شد"); close(); openPath(cwd);
-        } catch (e) { toast("ذخیره نشد"); ed.disabled = false; }
+        } catch (e) { toast("ذخیره نشد: " + e.message); ed.disabled = false; }
       };
     };
     acts.append(ed, dl, cl);
+    if (editNow) ed.click();
   });
 }
 
@@ -1219,30 +1456,28 @@ async function loadActivity() {
   const on = $("#a-server").value;   // the activity dropdown's server (default: all / hub)
   aData = { on };
   try {
-    const jobsOn = on || "";         // jobs are per-server; with "all servers" selected, show the hub's
-    const [a, j] = await Promise.all([apiJSON("/audit?n=500" + (on ? "&on=" + enc(on) : "")),
-      apiJSON(withOn("/jobs?json=1", jobsOn)).catch(() => ({ jobs: [] }))]);
-    aData = { on, jobsOn, audit: a.entries, jobs: j.jobs || [] };
-  } catch (e) { aData = { on, jobsOn: on || "", audit: [], jobs: [], error: e.message }; }
+    const names = SERVERS.filter((s) => (s.self || s.online) && (!on || s.name === on)).map((s) => s.name);
+    const [a, ...js] = await Promise.all([apiJSON("/audit?n=500" + (on ? "&on=" + enc(on) : "")),
+      ...names.map((n) => apiJSON(withOn("/jobs?json=1", n)).then((j) => j.jobs.map((x) => Object.assign(x, { srv: n })), () => []))]);
+    aData = { on, audit: a.entries, jobs: js.flat() };
+  } catch (e) { aData = { on, audit: [], jobs: [], error: e.message }; }
   renderActivity();
 }
 function who(k) { return !k ? "" : k === "@server" ? "از ترمینال سرور" : k.startsWith("hub:") ? "" : "کلید " + k; }
 function renderActivity() {
   if (!aData) return;
-  const jobsOn = aData.jobsOn || "";
-  const jobsName = jobsOn || HUB || "";
   const run = $("#a-running"); run.innerHTML = "";
   const active = (aData.jobs || []).filter((j) => !j.done);
   if (active.length) {
-    run.append(h("h2", { class: "sec" }, h("span", { class: "eyebrow", text: "RUNNING" }), "در حال اجرا روی " + jobsName));
+    run.append(h("h2", { class: "sec" }, h("span", { class: "eyebrow", text: "RUNNING" }), "در حال اجرا"));
     const ul = h("ul", { class: "list card" });
     for (const j of active) {
-      const stop = h("button", { class: "btn danger sm", onclick: async () => {
-        try { await post(withOn("/job/" + j.id + "/kill?json=1", jobsOn)); toast("متوقف شد"); } catch (e) { toast(e.message); }
+      const stop = h("button", { class: "btn danger sm rw", onclick: async () => {
+        try { await post(withOn("/job/" + j.id + "/kill?json=1", j.srv)); toast("متوقف شد"); } catch (e) { toast(e.message); }
         setTimeout(loadActivity, 600); } });
       btnLabel(stop, "stop", "توقف");
       ul.append(h("li", { class: "item" }, h("div", { class: "ico run" }, h("span", { class: "spin" })),
-        h("div", { class: "grow" }, h("div", { class: "cmd", text: j.command }), h("div", { class: "m", text: duration(j.seconds) + " است که اجرا می‌شود" })), stop));
+        h("div", { class: "grow" }, h("div", { class: "cmd", text: j.command }), h("div", { class: "m", text: j.srv + " · " + duration(j.seconds) + " است که اجرا می‌شود" })), stop));
     }
     run.append(ul);
   }
@@ -1261,11 +1496,11 @@ function renderActivity() {
       case "run":
         title = "اجرای دستور"; body = e.cmd || e.detail; iconName = "term"; cls = "run";
         if (e.job in exits) badge = h("span", { class: "pill " + (exits[e.job] === 0 ? "ok" : "bad"), text: exits[e.job] === 0 ? "موفق" : "خطا " + fa(exits[e.job]) });
-        else badge = h("span", { class: "pill acc", text: "در جریان" });
+        else if (active.some((j) => j.id === e.job)) badge = h("span", { class: "pill acc", text: "در جریان" });
         break;
       case "kill": title = "توقف دستور"; iconName = "stop"; cls = "run"; break;
       case "read": title = "خواندن فایل"; body = e.path; iconName = "download"; cls = "file"; break;
-      case "write": title = "نوشتن فایل"; body = e.path + (e.bytes != null ? "  (" + bytes(e.bytes) + ")" : ""); iconName = "upload"; cls = "file"; break;
+      case "write": title = "نوشتن فایل"; body = e.path; iconName = "upload"; cls = "file"; break;
       case "expire": title = "انقضای کلید " + (e.name || ""); body = e.until ? "تا " + when(e.until * 1000) : "بدون انقضا"; iconName = "clock"; break;
       case "rotate": title = "کلید تازه برای " + (e.name || ""); iconName = "key"; break;
       case "key-add": title = "کلید جدید: " + (e.name || ""); iconName = "key"; break;
@@ -1281,6 +1516,7 @@ function renderActivity() {
     }
     const meta = [ago(t)];
     if (srv && !/^server-|join-download|update/.test(e.a)) meta.push(srv);
+    if (e.a === "write" && e.bytes != null) meta.push(bytes(e.bytes));
     const w = who(e.key); if (w) meta.push(w);
     const li = h("li", { class: "item tap" },
       h("div", { class: "ico " + cls, icon: iconName }),
@@ -1288,9 +1524,86 @@ function renderActivity() {
         h("div", { class: "row", style: "gap:8px" }, h("span", { class: "t grow", text: title }), badge),
         body ? h("div", { class: "cmd", text: body }) : null,
         h("div", { class: "m", title: when(t) + (e.ip ? " · " + e.ip : "") }, meta.join(" · "))));
+    if (e.a === "run" && body) li.append(h("button", { class: "more", icon: "copy", "aria-label": "کپی دستور", onclick: (ev) => { ev.stopPropagation(); copy(body, "دستور"); } }));
     li.onclick = () => li.classList.toggle("open");
     list.append(li);
   }
+}
+
+/* ------------------------------------------------------------------ check-up and update */
+const CHECK = { disk: "دیسک", "disk /": "دیسک سیستم", way: "راه اتصال", hub: "هاب", certificate: "گواهی", update: "به‌روزرسانی", firewall: "فایروال",
+  address: "آدرس", "by name": "آدرس با اسم", keys: "کلیدها", version: "نسخه" };
+const n = (x) => fa(Number(x), { useGrouping: false });
+const CHECK_FA = [
+  [/^only (\d+) MB free/, (m) => "فقط " + n(m[1]) + " مگابایت خالی است؛ دستورها و به‌روزرسانی خطا می‌دهند"],
+  [/^(\d+) MB free$/, (m) => n(m[1]) + " مگابایت خالی"], [/^([\d.]+) GB free$/, (m) => fa(Number(m[1])) + " گیگ خالی"],
+  [/^cannot write in/, () => "روی دیسک چیزی نوشته نمی‌شود"],
+  [/^(\S+): port (\d+) was closed; opened it$/, (m) => "پورت " + n(m[2]) + " در " + m[1] + " بسته بود؛ بازش کردم"],
+  [/^(\S+): port (\d+) (open|opened)$/, (m) => "پورت " + n(m[2]) + " در " + m[1] + " باز است"],
+  [/^(\S+): port (\d+) /, (m) => "پورت " + n(m[2]) + " در " + m[1] + " بسته است"],
+  [/^nothing on this server blocks/, () => "چیزی روی این سرور جلوی پورت را نگرفته"],
+  [/^(\S+) port (\d+) answers$/, (m) => "\u2066" + m[1] + ":" + m[2] + "\u2069 جواب می‌دهد"],
+  [/^another program answers/, () => "برنامه‌ی دیگری روی این پورت جواب می‌دهد"],
+  [/^(\S+) port (\d+) does not answer/, (m) => "از خود سرور جواب نگرفتم. اگر از بیرون هم باز نمی‌شود، پورت TCP " + n(m[2]) + " را در پنل شرکت سرور باز کن"],
+  [/address looks like (\S+) now/, (m) => "آی‌پی سرور عوض شده (" + m[1] + ")؛ به‌روزرسانی را بزن"],
+  [/^valid for (\d+) more days/, (m) => n(m[1]) + " روز دیگر اعتبار دارد"], [/^ends in (-?\d+) days/, (m) => n(m[1]) + " روز دیگر تمام می‌شود؛ به‌روزرسانی را بزن"],
+  [/^(\S+) works(?:, certificate for (\d+) days)?$/, (m) => "\u2066" + m[1] + "\u2069 کار می‌کند"],
+  [/^off: AI agents in the cloud/, () => "خاموش است؛ ایجنت‌های ابری به IP خالی نمی‌رسند. روی هاب بزن: \u2066fatllm name on\u2069"],
+  [/points to (\S+), not to (\S+)/, (m) => "این اسم به " + m[1] + " اشاره می‌کند، نه " + m[2]],
+  [/Ports 80 and 443 must be open/, () => "جواب نمی‌دهد. پورت‌های ۸۰ و ۴۴۳ باید در پنل شرکت سرور باز باشند"],
+  [/^(\d+) keys?(?:, expired: (.+))?$/, (m) => n(m[1]) + " کلید" + (m[2] ? "؛ منقضی: " + m[2] : "")],
+  [/^waiting for its join line/, () => "دستور اتصال هنوز اجرا نشده"], [/^offline\./, () => "آفلاین است؛ روی همان سرور \u2066fatllm doctor\u2069 را بزن"],
+  [/^online with version (\S+):/, (m) => "آنلاین با نسخه‌ی قدیمی " + m[1] + "؛ به‌روزرسانی را بزن"], [/^online, (.+)$/, (m) => "آنلاین · \u2066" + m[1] + "\u2069"],
+  [/^([\d.]+)$/, (m) => "نسخه‌ی " + m[1]], [/^([\d.]+); ([\d.]+) is available/, (m) => "نسخه‌ی " + m[2] + " آمده؛ به‌روزرسانی را بزن"]
+];
+function doctorSheet(on, name) {
+  sheet(async (box, close) => {
+    const list = h("div", { style: "margin-top:8px" }, h("div", { class: "empty" }, h("span", { class: "spin" }), "در حال بررسی… (تا یک دقیقه)"));
+    const acts = h("div", { class: "acts" }), again = h("button", { class: "btn pri" });
+    btnLabel(again, "refresh", "بررسی دوباره"); again.onclick = () => { close(); doctorSheet(on, name); };
+    box.append(h("h3", { text: "بررسی سلامت " + name }), list, acts);
+    acts.append(h("button", { class: "btn", text: "بستن", onclick: close }));
+    let d;
+    try { d = await steady(() => apiJSON("/doctor" + (on ? "?on=" + enc(on) : "")), null, 2); }
+    catch (e) { list.replaceChildren(h("div", { class: "note bad", text: /unknown/.test(e.message) ? "این سرور نسخه‌ی قدیمی دارد؛ اول به‌روزش کن." : e.message })); return; }
+    const rank = { bad: 0, warn: 1, good: 2 }, bad = d.checks.filter((c) => c.state === "bad").length, warn = d.checks.filter((c) => c.state === "warn").length;
+    list.replaceChildren(h("div", { class: "note " + (bad ? "bad" : warn ? "warn" : ""), text: bad ? fa(bad) + " مشکل پیدا شد." : warn ? "کار می‌کند؛ " + fa(warn) + " مورد را ببین." : "همه‌چیز سالم است." }));
+    for (const c of d.checks.sort((x, y) => rank[x.state] - rank[y.state])) {
+      const hit = CHECK_FA.find(([re]) => re.test(c.detail)), srv = c.what.match(/^server (.+)$/);
+      list.append(h("div", { class: "check" }, h("i", { class: "dot " + { bad: "off", warn: "wait", good: "on" }[c.state], role: "img", "aria-label": { bad: "خراب", warn: "هشدار", good: "سالم" }[c.state] }),
+        h("div", { class: "grow" }, h("b", { text: srv ? "سرور " + srv[1] : CHECK[c.what] || c.what }),
+          h("span", hit ? { text: hit[1](c.detail.match(hit[0])) } : { class: "ltr", text: c.detail }))));
+    }
+    acts.prepend(again);
+  });
+}
+async function updateAll() {
+  if (!await confirmBox({ title: "به‌روزرسانی همه؟", text: "آخرین نسخه روی هاب و همه‌ی سرورهای وصل نصب می‌شود. کلید، سرورها و پورت همان می‌مانند و دستورهای در حال اجرا قطع نمی‌شوند. اگر نسخه‌ی تازه بالا نیاید، نسخه‌ی قبلی خودش برمی‌گردد.", ok: "به‌روز کن" })) return;
+  let r;
+  try { r = await post("/admin/update", {}); } catch (e) { toast(/not installed/.test(e.message) ? "دستور fatllm روی هاب نیست" : e.message); return; }
+  sheet(async (box, close) => {
+    const st = h("div", { class: "note row", role: "status" }, h("span", { class: "spin" }), h("span", { text: "در حال به‌روزرسانی… یکی دو دقیقه طول می‌کشد." }));
+    const log = h("pre", { style: "max-height:36vh" }), acts = h("div", { class: "acts" }, h("button", { class: "btn", text: "بستن", onclick: () => close() }));
+    let open = true; box._onclose = () => { open = false; };
+    box.append(h("h3", { text: "به‌روزرسانی" }), st, log, acts);
+    const end = Date.now() + 900000; let text = "";
+    while (open && Date.now() < end) {
+      await sleep(2500);
+      try {          // the hub restarts in between: a failed question is normal
+        const f = await fetch(BASE + "/file?path=" + enc(r.log), { cache: "no-store" });
+        if (f.ok) { text = stripAnsi(await f.text()); log.textContent = text.trim(); log.scrollTop = log.scrollHeight; }
+      } catch (e) { /* ask again */ }
+      const m = text.match(/\[exit (\d+)\]\s*$/);
+      if (!m) continue;
+      let v = ""; try { v = (await apiJSON("/stats")).version; } catch (e) { /* ignore */ }
+      st.className = "note" + (m[1] === "0" ? "" : " bad");
+      st.textContent = m[1] !== "0" ? "انجام نشد؛ نسخه‌ی قبلی سر جایش است. متن پایین علتش را می‌گوید."
+        : v && v !== r.version ? "تمام شد: نسخه‌ی " + v : "تمام شد؛ از قبل هم آخرین نسخه بود.";
+      if (m[1] === "0" && v && v !== r.version) { const b = h("button", { class: "btn pri", onclick: () => location.reload() }); btnLabel(b, "refresh", "باز کردن پنل تازه"); acts.prepend(b); }
+      loadServers(); return;
+    }
+    if (open) { st.className = "note warn"; st.textContent = "هنوز تمام نشده؛ چند دقیقه‌ی دیگر دوباره سر بزن."; }
+  });
 }
 
 /* ------------------------------------------------------------------ settings */
@@ -1301,7 +1614,6 @@ let AGENT_KEY = KEY;
 const masked = () => AGENT_KEY.replace(/(fat_.{4}).+$/, "$1••••••••••••");
 function renderKey() {
   $("#s-key").textContent = keyShown ? AGENT_KEY : masked();
-  $("#s-mcp").textContent = AGENT_KEY.replace(/(fat_.{4}).+$/, "$1…") + "/mcp";
   ico($("#s-key-eye"), keyShown ? "eyeoff" : "eye");
   $("#s-key-eye").setAttribute("aria-label", keyShown ? "پنهان کردن کلید" : "نمایش کلید");
 }
@@ -1312,14 +1624,17 @@ $("#s-msg-copy").onclick = () => copy("FATLLM key: " + AGENT_KEY, "پیام آم
 btnLabel($("#s-rotate"), "key", "کلید تازه");
 btnLabel($("#s-off"), "power", "خاموش کردن دسترسی");
 btnLabel($("#k-add"), "plus", "کلید تازه");
+btnLabel($("#s-doctor"), "shield", "بررسی سلامت"); $("#s-doctor").onclick = () => doctorSheet("", HUB || "");
+btnLabel($("#s-update"), "download", "به‌روزرسانی همه"); $("#s-update").onclick = updateAll;
+btnLabel($("#s-mcp-copy"), "copy", "کپی آدرس کانکتور"); $("#s-mcp-copy").onclick = () => copy(AGENT_KEY + "/mcp", "آدرس کانکتور");
 renderKey();
+const byName = () => STATS0 && /^https:\/\/[A-Za-z0-9.-]+(:\d+)?$/.test(STATS0.name_url || "") ? STATS0.name_url : "";
+const forAgent = (key) => byName() ? byName() + new URL(key).pathname : key;      // the address every agent can reach
 
 async function renderSettings() {
-  if (!STATS0) { try { STATS0 = await apiJSON("/stats"); } catch (e) { return; } }
-  const S = STATS0;
-  if (!S || typeof S !== "object") { STATS0 = null; return; }
-  const named = /^https:\/\/[A-Za-z0-9.-]+(:\d+)?$/.test(S.name_url || "");
-  AGENT_KEY = named ? S.name_url + BASE : KEY;
+  if (!STATS0) { try { setHub(await apiJSON("/stats")); } catch (e) { return; } }
+  const S = STATS0, named = byName();
+  AGENT_KEY = named ? named + BASE : KEY;
   renderKey();
   $("#s-direct-note").hidden = S.mode === "cert" || named;   // a public certificate: no browser warning
   $("#s-mcp-li").hidden = S.mode !== "cert" && !named;
@@ -1331,7 +1646,7 @@ async function renderSettings() {
   const rows = [["هاب", S.hub || S.name], ["سرور", S.hostname], ["سیستم‌عامل", S.os], ["پورت", S.port ? fa(S.port, { useGrouping: false }) : "—"],
     ["گواهی", S.mode === "cert" ? "عمومی (Let's Encrypt)" : "خودامضا (پین‌شده)"], ["این کلید", S.key_name], ["نسخه", "FATLLM " + S.version]];
   for (const [k, v] of rows) ab.append(h("dt", { text: k }), h("dd", { text: v || "—" }));
-  loadKeys();
+  if (!RO) loadKeys();
 }
 async function loadKeys() {
   const ul = $("#k-list");
@@ -1353,11 +1668,12 @@ async function loadKeys() {
   }
 }
 function showNewKey(title, text, key, after) {
+  key = forAgent(key);
   sheet((box, close) => {
     box._onclose = after;
     box.append(h("h3", { text: title }), h("p", { text }),
       h("div", { class: "keybox" }, h("code", { text: key }), h("button", { class: "ibtn", "aria-label": "کپی", icon: "copy", onclick: () => copy("FATLLM key: " + key, "کلید") })),
-      h("div", { class: "note small", text: "این کلید فقط همین‌جا کامل نشان داده می‌شود؛ بعداً هم از «کلیدها» قابل دیدن است." }),
+      h("div", { class: "note small", text: "بعداً هم از «کلیدها ← نمایش و کپی» می‌بینی‌اش." }),
       h("div", { class: "acts" }, h("button", { class: "btn pri", text: "کپی و بستن", onclick: () => { copy("FATLLM key: " + key, "کلید"); close(); } })));
   });
 }
@@ -1418,8 +1734,7 @@ $("#k-add").onclick = () => sheet((box, close) => {
     if (!NAME_RE.test(name)) { err.textContent = "اسم فقط حروف انگلیسی، عدد، - و _ باشد."; inp.focus(); return; }
     mk.disabled = true;
     try {
-      const r = await post("/admin/keys", { name, ro: roChk.checked });
-      if (exp !== "never") await post("/admin/expire", { name, in: exp });
+      const r = await post("/admin/keys", { name, ro: roChk.checked, in: exp });
       close(); showNewKey("کلید «" + name + "» آماده است", "این را به همان ایجنت بده.", r.key, loadKeys);
     } catch (e) { err.textContent = e.message; mk.disabled = false; }
   };
@@ -1447,15 +1762,20 @@ $("#s-off").onclick = async () => {
 
 /* ------------------------------------------------------------------ start */
 (async () => {
-  await loadServers();
+  // the hub's own numbers first: they say whether this key may change anything
+  const [, s] = await Promise.all([loadServers(), apiJSON("/stats").catch(() => null)]);
+  if (dead) return;
+  if (s) { setHub(s); drawn = ""; renderHero(); if (SERVERS.length) { renderPicker(); renderServerGrid(); } }
   go((location.hash || "#home").slice(1));
-  if (view !== "home") loadStats();
+  resumeJobs();
 })();
-setInterval(() => {
+const refresh = () => {
   if (dead || document.hidden) return;
   loadServers();
   if (view === "home") loadStats();
-}, 12000);
+};
+setInterval(refresh, 12000);
+document.addEventListener("visibilitychange", refresh);
 </script>
 </body>
 </html>

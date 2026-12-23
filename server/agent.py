@@ -102,6 +102,7 @@ HUB_PROXY = ENV("FATLLM_PROXY", "").strip()   # http://host:port on the node (e.
 # the names a hub offers its nodes, tried in this order (then the bare address)
 COVERS = [h for h in (ENV("FATLLM_COVERS", "") or "www.speedtest.net www.digikala.com www.google.com "
                       "www.microsoft.com").replace(",", " ").split() if HOST_RE.match(h)]
+UNIT_FILE = ENV("FATLLM_UNIT", "/etc/systemd/system/fatllm.service")
 RESTART = ENV("FATLLM_RESTART", "systemctl restart fatllm")   # how a node restarts itself (tests: true)
 
 JOBS_DIR = os.path.join(STATE_DIR, "jobs")
@@ -881,10 +882,17 @@ def sweep_parts():
 
 
 def housekeeping():
-    """Every few seconds: stop commands whose output would fill the disk. Hourly: remove leftovers."""
-    last = 0
+    """Every few seconds: stop commands whose output would fill the disk. Every ten minutes: is our
+    port still open in this server's firewall? Hourly: remove leftovers."""
+    last, walls = 0, time.time()
     while True:
         try:
+            if time.time() - walls > 600:       # a firewall that was switched on or reloaded since
+                walls = time.time()
+                for p in open_ports():
+                    for how, state in firewall(p):
+                        if state != "open":
+                            print("firewall: %s port %d %s" % (how, p, state), flush=True)
             if time.time() - last > 3600:
                 last = time.time()
                 prune_jobs()
@@ -1934,7 +1942,7 @@ def servers():
         out.append(e)
     for j in d["joins"]:
         if j.get("expires", 0) > now() and not any(s["name"] == j["name"] for s in out):
-            out.append({"name": j["name"], "role": "node", "online": False, "joining": True})
+            out.append({"name": j["name"], "role": "node", "online": False, "joining": True, "expires": j["expires"]})
     return out
 
 
@@ -2936,16 +2944,17 @@ class Handler(BaseHTTPRequestHandler):
                 raise OpError(400, "a key name uses letters, digits, - and _ (up to 32)")
             token = new_token("fat_")
             ro = truthy(body.get("ro", ""))
+            exp = parse_duration(body.get("in"))
 
             def upd(d):
                 if any(k["name"] == name for k in d["keys"]):
                     return False
-                d["keys"].append({"name": name, "token": token, "created": now(), "expires": 0, "ro": ro})
+                d["keys"].append({"name": name, "token": token, "created": now(), "expires": exp, "ro": ro})
                 return True
             if not STORE.modify(upd):
                 raise OpError(409, "a key named %s already exists" % name)
             audit({"a": "key-add", "key": who, "ip": ip, "name": name, "detail": "read-only" if ro else ""})
-            return self.send_json(200, {"name": name, "ro": ro, "key": self.root() + "/" + token})
+            return self.send_json(200, {"name": name, "ro": ro, "expires": exp, "key": self.root() + "/" + token})
         if path == "/admin/keys/show":
             k = STORE.key(str(body.get("name") or ""))
             if not k:
@@ -3530,8 +3539,10 @@ def node_main():
         sys.exit("FATLLM_HUB and FATLLM_NODE_TOKEN are needed; join again from the hub.")
     ensure_dirs(STATE_DIR, JOBS_DIR, PARTS_DIR, LOG_DIR)
     adopt_jobs()
+    refresh_unit()
     threading.Thread(target=housekeeping, daemon=True).start()
     link = HubLink()
+    node_status(connected=False, error="connecting", via=link.describe())     # (not what the last run said)
     workers = threading.BoundedSemaphore(200)
     print("fatllm %s node '%s' -> %s (%s)" % (VERSION, NAME, HUB_URL, link.describe()), flush=True)
 
@@ -3578,6 +3589,7 @@ def node_main():
     threading.Thread(target=tell_done, daemon=True).start()
     backoff, info_at, home_at, old_at = 1, 0, time.time(), time.time()
     connected = beats = False
+    good_at = time.time()
     got = []                # requests of the last answer: the hub sends again what we do not confirm
     seen = deque(maxlen=5000)
     while True:
@@ -3599,7 +3611,7 @@ def node_main():
             if not connected:
                 print("connected to the hub (%s)" % link.describe(), flush=True)
             connected, beats = True, bool(r.get("beat"))
-            backoff = 1
+            backoff, good_at = 1, time.time()
             node_status(connected=True, last_ok=now(), hub_name=r.get("hub"), via=link.describe())
             if "alt" in r:
                 link.set_alt(str(r.get("alt") or ""))
@@ -3641,8 +3653,24 @@ def node_main():
             node_status(connected=False, error="cannot reach the hub (%s): %s" % (
                 link.describe(), getattr(e, "reason", None) or e or type(e).__name__), via=link.describe())
             if not was:                                 # a link that just broke is tried again at once
-                time.sleep(backoff)
-                backoff = min(backoff * 2, 30)
+                time.sleep(backoff)                     # (a hub that restarts is back within a minute or so)
+                backoff = min(backoff * 2, 8 if time.time() - good_at < 900 else 30)
+
+
+def refresh_unit():
+    """A server that joined with an older version keeps its first service file: add what came later
+    (a command that runs out of memory must not end the other commands)."""
+    try:
+        with open(UNIT_FILE) as f:
+            text = f.read()
+        lines = [k for k in ("LimitNOFILE=65536", "TasksMax=infinity", "OOMPolicy=continue")
+                 if not re.search("^" + k.split("=")[0] + "=", text, re.M)]
+        if lines and re.search(r"^KillMode=process$", text, re.M):
+            write_atomic(UNIT_FILE, re.sub(r"^KillMode=process$", "\n".join(["KillMode=process"] + lines), text,
+                                           count=1, flags=re.M), 0o644)
+            tool("systemctl", "daemon-reload")
+    except (OSError, ValueError):
+        pass
 
 
 def failed_update():

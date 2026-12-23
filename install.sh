@@ -26,6 +26,7 @@
 # Running it again repairs/updates the install and keeps the keys, the port and the servers.
 # Fully automatic: it never asks anything (only sudo may ask for your password).
 set -euo pipefail
+umask 022
 
 RAW="${FATLLM_RAW:-https://raw.githubusercontent.com/SaeedCrazy/FATLLM-FULL-ACCESS-TO-LLM-/HEAD}"
 APP=/opt/fatllm
@@ -193,6 +194,14 @@ if [ -f "$CONF" ] && [ -f "$APP/agent.py" ]; then
   done
   [ ! -f "$STATE/tls/cert.pem" ] || cp -Rp "$STATE/tls" "$PREV/tls"
 fi
+# shellcheck disable=SC1090
+agent_api() { ( set -a; . "$CONF"; set +a; "$PY" "$APP/agent.py" admin api "$@" ); }
+online_nodes() {  # names of the connected servers that are online now
+  agent_api GET "/servers?json=1" 2>/dev/null | "$PY" -c 'import json,sys
+for s in json.load(sys.stdin)["servers"]:
+    if s.get("online") and not s.get("self"): print(s["name"])' 2>/dev/null || true
+}
+WERE_ONLINE="$([ -z "$OLD_VERSION" ] || online_nodes)"
 install -m 0755 "$TMP/agent.py" "$APP/agent.py"
 install -m 0644 "$TMP/srv" "$APP/srv"
 install -m 0644 "$TMP/panel.html" "$APP/panel.html"
@@ -203,6 +212,17 @@ rm -f "$APP/cloudflared"
 if [ -n "$OLD_VERSION" ] && [ "$OLD_VERSION" != "$NEW_VERSION" ]; then ok "Version $OLD_VERSION -> $NEW_VERSION"
 else ok "Version $NEW_VERSION, command: fatllm"; fi
 
+# This version's own files, for later: "fatllm port", "mode" and "name" work without a download.
+save_src() {
+  local d="$TMP/keep" f
+  mkdir -p "$d/server"
+  for f in agent.py panel.html ui.sh fatllm; do cp "$TMP/$f" "$d/server/$f"; done
+  cp "$TMP/srv" "$d/srv"
+  if [ -f "${BASH_SOURCE[0]:-}" ]; then cp "${BASH_SOURCE[0]}" "$d/install.sh"
+  else ( fetch install.sh "$d/install.sh" ) 2>/dev/null || return 0; fi
+  rm -rf "${APP:?}/src"
+  cp -R "$d" "$APP/src"
+}
 roll_back() {  # the new version does not start: put the old one back, as it was
   [ -n "$OLD_VERSION" ] || return 1
   warn "Going back to version $OLD_VERSION"
@@ -412,7 +432,6 @@ close_old_ports() {  # ports we opened earlier and no longer use
 
 # Talk to the running agent the way `fatllm` does (root-only token, never on a command line).
 # shellcheck disable=SC1090
-agent_api() { ( set -a; . "$CONF"; set +a; "$PY" "$APP/agent.py" admin api "$@" ); }
 
 check_local() {  # the new agent answers
   local i
@@ -621,6 +640,7 @@ remove_name() {
   fi
   if [ -f "$CADDY_MAIN" ] && grep -q '^import /etc/caddy/fatllm.d/' "$CADDY_MAIN"; then
     sed -i "/^$NAME_MARK (fatllm name)\$/d; /^import \/etc\/caddy\/fatllm.d\//d" "$CADDY_MAIN"
+    rmdir /etc/caddy/fatllm.d 2>/dev/null || true
     reload_caddy || true
   fi
   if [ -f /etc/systemd/system/fatllm-name.service ]; then
@@ -740,7 +760,13 @@ fi
 
 # servers already connected get the new version too
 if "$PY" -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("nodes") else 1)' "$KEYS" 2>/dev/null; then
-  ui_wait "Waiting for the connected servers" 3
+  for _ in $(seq 1 20); do       # the ones that were online come back within seconds
+    now_online=" $(online_nodes | tr '\n' ' ')" missing=0
+    for n in $WERE_ONLINE; do case "$now_online" in *" $n "*) ;; *) missing=1 ;; esac; done
+    [ "$missing" = 1 ] || break
+    ui_wait "Waiting for the connected servers" 1
+  done
+  ui_spin_end
   if out="$(agent_api POST /admin/servers/update 2>/dev/null)"; then
     printf '%s' "$out" | "$PY" -c 'import json,sys
 for n, v in sorted(json.load(sys.stdin)["servers"].items()): print("%s\t%s" % (n, v))' 2>/dev/null \
@@ -755,11 +781,12 @@ for n, v in sorted(json.load(sys.stdin)["servers"].items()): print("%s\t%s" % (n
 fi
 
 echo
+save_src
 ui_box "$G" "FATLLM is ready"
 fatllm key
 port_now="$(sed -n 's/^FATLLM_PORT=//p' "$CONF")"
 note "Not reachable? Open TCP port $port_now in"
-note "your provider's firewall panel. Anything wrong:"
+note "your provider's panel. Anything wrong:"
 note "  fatllm doctor"
 note "Connect another server (e.g. in Iran):"
 note "  fatllm add-server iran"
