@@ -83,7 +83,7 @@ other_address() {  # a hub answers at https://IP:9001 and, for the cloud, at htt
 }
 
 curl_() {  # URL [options]. The address holds the key: it goes in a file, not where "ps" shows it.
-  local u="$WORK/url${ON:+-$ON}"
+  local u="$WORK/url"
   printf 'url = "%s"\n' "${1//\"/%22}" > "$u"; shift
   if [ "${#TLS[@]}" -gt 0 ]; then set -- "${TLS[@]}" "$@"; fi
   curl -g -K "$u" "$@"
@@ -258,7 +258,9 @@ fleet_run() {
   names="$(awk 'NR>1 && ($2=="online"||$2=="hub"){print $1}' "$WORK/names")"
   [ -n "$names" ] || die "no servers are online"
   for n in $names; do
-    ( trap - EXIT; ON="$n"; c=0; do_run "$1" >"$WORK/all-$n" 2>&1 || c=$?; echo "$c" > "$WORK/all-$n.code" ) &
+    # (each with its own folder for the files of its requests)
+    ( trap - EXIT; ON="$n" c=0 out="$WORK/all-$n"; WORK="$out.tmp"; mkdir "$WORK"
+      do_run "$1" >"$out" 2>&1 || c=$?; echo "$c" > "$out.code" ) &
   done
   for n in $names; do
     while [ ! -s "$WORK/all-$n.code" ]; do sleep 0.1; done
@@ -328,6 +330,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 set -- "${ARGS[@]+"${ARGS[@]}"}"
+[ -z "$ON" ] || [[ "$ON" =~ ^[A-Za-z0-9._-]+$ ]] || die "no server is named $ON (srv servers lists them)"
 
 cmd="${1:-}"
 case "$cmd" in

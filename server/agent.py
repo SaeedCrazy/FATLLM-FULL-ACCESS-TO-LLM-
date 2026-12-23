@@ -1682,7 +1682,7 @@ def op_doctor(a, ctx):
                 if re.match(r"^[0-9.]+$", ip) and ip != host and ip not in tool("ip", "-4", "addr")[1] \
                         and host not in tool("ip", "-4", "addr")[1]:
                     add("warn", "address", "this server's address looks like %s now, the key says %s: "
-                        "run fatllm update" % (ip, host))
+                        "run fatllm update%s" % (ip, host, " --ip auto" if ENV("FATLLM_IP") else ""))
             except (OSError, ValueError):
                 pass
     if TLS_CERT:
@@ -1909,6 +1909,13 @@ class NodeLink(object):
                     print("two machines use the key of server %s" % self.name, flush=True)
                 self.replaced[self.instance] = time.time()
                 self.instance = instance
+                # What the agent before had taken it will not answer any more. Its commands go on running;
+                # whoever waits asks the new agent for them (now, not after the time limit).
+                here = {i["rid"] for i in self.queue} | set(self.sent)
+                for rid, (ev, box) in self.pending.items():
+                    if rid not in here and not ev.is_set():
+                        box["restarted"] = True
+                        ev.set()
                 self.refused.pop(instance, None)
                 for old in (self.replaced, self.refused):
                     while len(old) > 20:
@@ -2024,7 +2031,7 @@ def remote_call(name, op, args, ctx):
     while not ev.wait(1.0):
         if time.time() > deadline or not lk.online():
             break
-    if not ev.is_set():
+    if not ev.is_set() or box.get("restarted"):
         with lk.cond:
             lk.pending.pop(rid, None)
             lk.sent.pop(rid, None)
@@ -2034,7 +2041,8 @@ def remote_call(name, op, args, ctx):
             except ValueError:
                 taken = True
         online = lk.online()
-        state = "did not answer within %ds" % timeout if online else "went offline (it reconnects by itself)"
+        state = ("restarted its agent" if box.get("restarted") else "did not answer within %ds" % timeout if online
+                 else "went offline (it reconnects by itself)")
         if not taken:
             hint = "nothing was started there"
         elif op == "run":
@@ -2043,7 +2051,7 @@ def remote_call(name, op, args, ctx):
             hint = "ask for job %s again" % job
         else:
             hint = "try again"
-        raise OpError(504 if online else 503, "server %s %s; %s" % (name, state, hint))
+        raise OpError(503 if box.get("restarted") or not online else 504, "server %s %s; %s" % (name, state, hint))
     if not box.get("ok"):
         raise OpError(int(box.get("code") or 500), box.get("error") or "the server reported an error")
     return box.get("data")

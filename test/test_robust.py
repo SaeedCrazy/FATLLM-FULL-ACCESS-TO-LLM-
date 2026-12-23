@@ -1230,6 +1230,26 @@ class NodeTroubleTest(unittest.TestCase):
         self.assertTrue(wait_until(lambda: self.c.call("/run?on=iran", b"true", "POST")[0] == 200))
         self.assertFalse(self.node().get("note"))
 
+    @unittest.skipUnless(shutil.which("curl"), "needs curl")
+    def test_agent_restarts_while_a_command_runs(self):
+        """Killed or updated: the command goes on, and whoever waits for it gets its answer at once."""
+        self.start_hub()
+        self.join()
+        p = self.start(self.node_env)
+        self.assertTrue(wait_until(self.online))
+        env = dict(os.environ, HOME=self.tmp, FATLLM_KEY=self.c.base, FATLLM_CERT_FILE=self.crt, NO_PROXY="*",
+                   no_proxy="*")
+        t = time.time()
+        srv = subprocess.Popen([SRV, "--on", "iran", "echo a; sleep 5; echo b; exit 7"], env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertTrue(wait_until(lambda: b"sleep 5" in self.c.call("/jobs?on=iran")[2]))
+        p.send_signal(signal.SIGKILL)
+        p.wait(5)
+        self.start(self.node_env)
+        out, err = srv.communicate(timeout=60)
+        self.assertEqual((srv.returncode, out.split(b"[")[0]), (7, b"a\nb\n"), err)
+        self.assertLess(time.time() - t, 20)
+
     def test_what_a_failed_call_says(self):
         """Whether the command may be running there decides what the agent does next."""
         self.start_hub(FATLLM_NODE_ONLINE="3")

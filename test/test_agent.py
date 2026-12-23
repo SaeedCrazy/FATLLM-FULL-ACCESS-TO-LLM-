@@ -513,6 +513,7 @@ class HubTest(unittest.TestCase):
         self.assertEqual(json.loads(body)["error"]["code"], -32601)
 
     # --- srv client
+    @unittest.skipUnless(shutil.which("curl"), "needs curl")
     def test_srv(self):
         home = tempfile.mkdtemp()
         env = dict(os.environ, FATLLM_KEY=self.base, HOME=home, NO_PROXY="*", no_proxy="*")
@@ -639,6 +640,7 @@ class NodeTest(unittest.TestCase):
         self.assertTrue(st["connected"])
         self.assertIn("TLS name www.example.com", st["via"])        # pinned cert, cover name
 
+    @unittest.skipUnless(shutil.which("curl"), "needs curl")
     def test_b_join_line_tries_cover_names(self):
         code, r = self.c.json("/admin/servers", {"name": "linetest"})
         line = r["command"]
@@ -671,6 +673,7 @@ class NodeTest(unittest.TestCase):
             self.assertEqual(f.read(), "through the link")   # not a broken ".part" next to the link
         self.assertFalse([n for n in os.listdir(self.tmp) if n.endswith(".part")])
 
+    @unittest.skipUnless(shutil.which("curl"), "needs curl")
     def test_srv_all_fleet(self):
         home = tempfile.mkdtemp()
         env = dict(os.environ, HOME=home, NO_PROXY="*", no_proxy="*", FATLLM_KEY="")
@@ -738,6 +741,7 @@ class NodeTest(unittest.TestCase):
         self.assertEqual(s["role"], "node")
         self.assertEqual(s["name"], "iran")
 
+    @unittest.skipUnless(shutil.which("curl"), "needs curl")
     def test_srv_on_node(self):
         home = tempfile.mkdtemp()
         env = dict(os.environ, HOME=home, NO_PROXY="*", no_proxy="*", FATLLM_KEY="")
