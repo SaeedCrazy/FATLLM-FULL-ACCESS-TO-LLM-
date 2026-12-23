@@ -1302,6 +1302,32 @@ class NodeTroubleTest(unittest.TestCase):
         self.assertIn(b"through", self.c.call("/run?on=iran", b"echo through", "POST")[2])
         front.sock.close()
 
+    def test_offline_while_the_hub_moved(self):
+        """It comes back by name, and the hub tells it the address (and certificate) it has now."""
+        front_dir = os.path.join(self.tmp, "front")
+        os.makedirs(front_dir)
+        front = TlsFront(*make_cert(front_dir), target_port=self.port)
+        self.start_hub(FATLLM_NAME_URL="https://localhost:%d" % front.port, FATLLM_PUBLIC_URL=self.url)
+        self.join()
+        gone = "https://127.0.0.1:%d" % free_port()
+        self.node_env.update(FATLLM_HUB=gone, FATLLM_HUB_CA="", FATLLM_HUB_ALT="https://localhost:%d" % front.port,
+                             SSL_CERT_FILE=os.path.join(front_dir, "cert.pem"))
+        with open(self.conf, "w") as f:
+            f.write("".join("%s=%s\n" % (k, v) for k, v in self.node_env.items() if k.startswith("FATLLM_")))
+        self.start(self.node_env)
+        self.assertTrue(wait_until(lambda: self.settings()["FATLLM_HUB"] == self.url, 30))
+        self.assertEqual(self.settings()["FATLLM_HUB_PREV"], gone)
+        with open(self.settings()["FATLLM_HUB_CA"]) as f, open(self.crt) as g:
+            self.assertEqual(f.read(), g.read())
+        front.sock.close()
+
+    def test_an_own_name_is_also_followed_by_dns(self):
+        for alt, dns in (("https://ai.example.com", True), ("https://fat.1-2-3-4.sslip.io", False)):
+            a = load_agent("fatllm_agent_dns%d" % dns, FATLLM_ROLE="node", FATLLM_HUB="https://1.2.3.4:9001",
+                           FATLLM_NODE_TOKEN="node_x", FATLLM_HUB_ALT=alt)
+            self.assertEqual([r.addr for r in a.HubLink().routes if r.kind == "alt"],
+                             ["1.2.3.4"] + (["ai.example.com"] if dns else []))
+
     def test_the_hub_tells_its_second_address(self):
         self.start_hub(FATLLM_NAME_URL="https://fat.example.test")
         self.join()

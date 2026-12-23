@@ -9,7 +9,10 @@
 
 ui_init() {
   UI_COLS=80
-  if [ -t 1 ]; then UI_COLS="$(tput cols 2>/dev/null || echo 80)"; fi
+  if [ -t 1 ]; then        # (asked of the terminal itself: with "curl ... | bash" stdin is no terminal)
+    UI_COLS="$( { stty size </dev/tty | cut -d' ' -f2; } 2>/dev/null || true)"
+    case "$UI_COLS" in '' | 0) UI_COLS="$(tput cols 2>/dev/null || echo 80)" ;; esac
+  fi
   case "$UI_COLS" in '' | *[!0-9]*) UI_COLS=80 ;; esac
   [ "$UI_COLS" -ge 24 ] || UI_COLS=24
   UI_W=$(( UI_COLS > 62 ? 62 : UI_COLS ))

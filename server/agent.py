@@ -2127,6 +2127,18 @@ def late_update(name):
         audit({"a": "update-failed", "on": name, "detail": e.message})
 
 
+def follow_hub(name):
+    """This server was offline when the hub moved, and found it by another way: tell it the address."""
+    try:
+        ca = ""
+        if MODE == "direct" and TLS_CERT:
+            with open(TLS_CERT) as f:
+                ca = f.read()
+        call(name, "set_hub", {"url": PUBLIC_URL, "ca": ca}, {"ip": "", "who": "@hub"})
+    except (OpError, OSError) as e:
+        print("could not tell %s the new address: %s" % (name, getattr(e, "message", e)), flush=True)
+
+
 def servers():
     out = [dict(brief(), name=NAME, role="hub", online=True, self=True)]
     d = STORE.data()
@@ -3311,6 +3323,10 @@ class Handler(BaseHTTPRequestHandler):
                 if body["info"].get("version") != VERSION:
                     threading.Thread(target=late_update, args=(name,), daemon=True).start()
 
+            told = body.get("info") if isinstance(body.get("info"), dict) else {}
+            if told.get("hub") and PUBLIC_URL and PUBLIC_URL not in (told["hub"], told.get("prev")):
+                threading.Thread(target=follow_hub, args=(name,), daemon=True).start()
+
             def answer(items):
                 return json.dumps({"requests": items, "hub": NAME, "hub_version": VERSION,
                                    "url": PUBLIC_URL, "alt": NAME_URL, "beat": HEARTBEAT}).encode("utf-8")
@@ -3571,7 +3587,7 @@ class HubLink(object):
       1. its own address with a pinned certificate, showing one of several everyday TLS names
          (HUB_SNI = the one that worked last, then HUB_SNIS, then none);
       2. its by-name address on port 443 (public certificate), connecting to the same IP, so the
-         network's DNS is not needed;
+         network's DNS is not needed (and, for a name of the owner's own, to where its DNS record points);
       3. the address it had before it moved.
     A hub with a public certificate is reached by its real name instead of 1. FATLLM_PROXY = an HTTP
     proxy on this server, used with CONNECT, for networks where only a VPN client gets out."""
@@ -3598,6 +3614,9 @@ class HubLink(object):
         if au and au.hostname and (au.hostname, au.port or 443) != (hub.hostname, hub.port or 443):
             addr = hub.hostname if re.match(r"^[0-9.]+$|:", hub.hostname or "") else au.hostname
             routes.append(Route("alt", self.alt, addr, au.port or 443, au.hostname, tls_context(False)))
+            if addr != au.hostname and not au.hostname.endswith(".sslip.io"):
+                # a name of the owner's: its DNS record says where the hub is when its address changed
+                routes.append(Route("alt", self.alt, au.hostname, au.port or 443, au.hostname, tls_context(False)))
         if HUB_PREV:
             routes += self._address("old", HUB_PREV, HUB_PREV_CA, [HUB_SNI] + HUB_SNIS[:2] + [""])
         self.routes = routes
@@ -3872,6 +3891,8 @@ def node_main():
                 patience = HEARTBEAT * 3 + 3
             if time.time() - info_at > 300 or not connected:
                 body["info"] = dict(brief(), via=link.describe())
+                if link.route.kind != "hub":        # on a detour: does the hub have a new address?
+                    body["info"].update(hub=HUB_URL, prev=HUB_PREV)
                 note = failed_update()
                 if note:
                     body["info"]["note"] = note
@@ -3901,7 +3922,7 @@ def node_main():
             if time.time() - home_at > 600:
                 home_at = time.time()
                 link.go_home()
-            if link.route.kind != "old" or r.get("url") != HUB_PREV:
+            if link.route.kind == "hub" or r.get("url") != HUB_PREV:
                 old_at = time.time()
             elif time.time() - old_at > MOVE_PATIENCE:
                 print("the hub did not move after all; back to %s" % HUB_PREV, flush=True)

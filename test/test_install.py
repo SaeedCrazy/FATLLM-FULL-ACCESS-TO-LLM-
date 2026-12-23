@@ -63,9 +63,11 @@ class InstallTest(unittest.TestCase):
             script = script.replace(path, sb + path)
         script = script.replace("/run/systemd/system", sb + "/systemd-run")
         # this machine stands in for the server: its "public" address is 127.0.0.1, and it is root
-        script = script.replace('IP="$(public_ip || true)"', "IP=127.0.0.1")
-        script = script.replace('if [ -z "$IP" ] || is_private "$IP"; then', 'if [ -z "$IP" ]; then')
-        script = script.replace('if [ "$(id -u)" != 0 ]; then', "if false; then")
+        for real, here in (('IP="$(public_ip || true)"', 'IP="${IP_ARG:-127.0.0.1}"'),
+                           ('{ [ -z "$IP" ] || is_private "$IP"; }; then', '[ -z "$IP" ]; then'),
+                           ('if [ "$(id -u)" != 0 ]; then', "if false; then")):
+            self.assertIn(real, script)
+            script = script.replace(real, here)
         line = "\n%s/usr/local/bin/fatllm key\n" % sb
         self.assertIn(line, script)
         script = script.replace(line, '\nFATLLM_CONF="$CONF" FATLLM_APP="$APP"' + " " + line[1:])
@@ -216,9 +218,12 @@ allow) echo "$2  ALLOW  Anywhere" >> %s ;; delete) sed -i "\\#^$3 #d" %s ;; esac
         rc, out = self.install("--port", "random")               # again: another one again
         self.assertEqual(rc, 0, out)
         self.assertNotEqual(self.settings()["FATLLM_PORT"], now["FATLLM_PORT"])
+        rc, out = self.install("--ip", "127.0.0.2")              # a new address wins over the old one
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.settings()["FATLLM_HOST"], "127.0.0.2")
         rc, out = self.install("--ip", "auto")
         self.assertEqual(rc, 0, out)
-        self.assertEqual(self.settings()["FATLLM_IP"], "")
+        self.assertEqual((self.settings()["FATLLM_IP"], self.settings()["FATLLM_HOST"]), ("", "127.0.0.1"))
 
     def test_a_domain_that_does_not_work_leaves_a_working_hub(self):
         fake = os.path.join(self.sb, "bin", "caddy")              # starts, but never gets a certificate

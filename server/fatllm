@@ -413,17 +413,17 @@ add_server() {  # NAME [--no-wait] [--host IP] [--user root] [--port 22] [--iden
   if [ -n "$host" ]; then add_server_ssh "$name" "$host" "$user" "$sshport" "$ident" "$cmd"; return; fi
   ui_head "ADD SERVER" "$name"
   echo
-  note "1. Log in to your other server as root (SSH)."
+  note "1. Log in to the other server as root."
   note "2. Paste this one line, press Enter:"
   echo
   printf '%s%s%s\n' "$G" "$cmd" "$R"
   echo
   ui_rule
-  note "The server dials out to this hub, so it needs"
-  note "no open port (fine for a server in Iran), and the"
-  note "connection then stays up for good."
-  note "Tip: 'fatllm add-server $name --host IP --user root'"
-  note "logs in for you."
+  note "It dials out to this hub: no open port"
+  note "needed (fine for a server in Iran), and"
+  note "it stays connected for good."
+  note "Or let this hub log in and do it:"
+  note "  fatllm add-server $name --host IP"
   ui_rule
   [ "$nowait" = 1 ] && return 0
   [ "$UI_TTY" = 1 ] && [ -t 0 ] || return 0
@@ -874,7 +874,7 @@ case "${cmd:-key}" in
     else die "No answer. See: fatllm status"; fi ;;
   port)
     p="${1:-}"
-    { [ "$p" = random ] || [[ "$p" =~ ^[0-9]+$ ]]; } || die "usage: fatllm port <number|random>   (now: ${FATLLM_PORT:-?})"
+    { [ "$p" = random ] || [[ "$p" =~ ^[0-9]+$ ]]; } || die "usage: fatllm port NUMBER | random, now ${FATLLM_PORT:-?}"
     change_settings --port "$p" ;;
   mode)
     m="${1:-}"; [ $# -gt 0 ] && shift
@@ -882,7 +882,7 @@ case "${cmd:-key}" in
       direct | selfsigned | self-signed) change_settings --no-cert "$@" ;;
       cert | caddy | public) change_settings --cert "$@" ;;
       tunnel) die "the tunnel mode was removed: it was unstable. 'direct' (default) works everywhere." ;;
-      *) die "usage: fatllm mode direct | cert [--domain NAME]" ;;
+      *) die "usage: fatllm mode direct | cert [--domain X]" ;;
     esac ;;
   name)
     case "${1:-status}" in

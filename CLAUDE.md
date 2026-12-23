@@ -21,7 +21,9 @@ anything on their side except the install one-liner, the join line, or a `fatllm
    - `./srv get <remote> [local]`, `./srv put <local> <remote> [mode]`, `./srv info` (all take `--on`)
    - srv retries dropped connections with the same job id, so a command never runs twice. It exits
      with the command's own code, 75 = still running, 2 = srv itself could not do it. When the
-     address in the key is out of reach it tries the hub's other one (by name on 443 / by IP).
+     address in use is out of reach it tries the hub's other one (by name on 443 / by IP), both ways
+     round; the hub names that other address in `X-Fatllm-Also` and srv keeps it in
+     `~/.fatllm-key-also`. `srv key -` reads the key from stdin (it stays out of the process list).
 3. Work on your own. The owner granted root and does not want approval prompts for routine
    work. Ask first only before unrecoverable data loss, or before something that could lock
    them out (SSH, firewall, network config: keep their current SSH access working).
@@ -68,9 +70,12 @@ on the hub (it checks service, port, firewall, address, certificate, disk, serve
   the bare address, the by-name address on 443 (`FATLLM_HUB_ALT`, dialled at the hub's own IP, no DNS),
   the address before the last move (`FATLLM_HUB_PREV`); every 10 minutes it tries to go home to the
   first. A dead connection is noticed by the hub's heartbeats (`beat`), requests a node does not confirm
-  (`got`) are sent again, and the node drops the ones it has already seen. `FATLLM_PROXY` (or https_proxy when the line is
-  run) sends the node through a local HTTP proxy such as a VPN client. A failed join line prints
-  curl's reason for every name it tried: that output says what the network blocks.
+  (`got`) are sent again, and the node drops the ones it has already seen. Uploads to a node go in pieces
+  that fit the speed of the line. Each server needs its own join line: when a copied server polls with the
+  same node token, the hub keeps the first, refuses the second (409) and says so in the servers list and
+  doctor. `FATLLM_PROXY` (or https_proxy when the line is run) sends the node through a local HTTP proxy
+  such as a VPN client. A failed join line prints curl's reason for every name it tried: that output says
+  what the network blocks.
 - **By name on 443** (`FATLLM_NAME_URL`, `FATLLM_BYNAME` auto|on|off): AI agents in the cloud reach only
   `https://<name>:443`, so the hub also answers at `https://fat.<ip>.sslip.io` through a Caddy in front
   of the agent (public certificate, so the claude.ai/ChatGPT connector works too). install.sh
@@ -85,21 +90,27 @@ on the hub (it checks service, port, firewall, address, certificate, disk, serve
   `update set_hub uninstall`): the same code serves local and remote calls. `?on=NAME` / MCP
   `server` pick the target.
 - **No double runs:** clients pass `?id=<8-32 hex>`; asking again with the same id returns the same
-  job. Jobs write output and exit code to files under `/var/lib/fatllm/jobs`; a restarted agent adopts
-  the ones still running (`adopt_jobs`, `KillMode=process`), so the exit code is right after an update.
+  job, and the same id with another command is refused (409). When a node's agent restarts while a call
+  waits for it, the hub answers 503 at once and the caller asks again for the same id. Jobs write output
+  and exit code to files under `/var/lib/fatllm/jobs`; a restarted agent adopts the ones still running
+  (`adopt_jobs`, `KillMode=process`), so the exit code is right after an update.
 - **Updates that cannot break it:** install.sh keeps the version before and puts it back when the new
   one does not answer (`roll_back`); a node's `op_update` leaves a watcher (`UPDATE_WATCH`) that restores
   the old files when the node is not connected within 3 minutes. The installer keeps its own copy in
   `/opt/fatllm/src`, so `fatllm port/mode/name` need no download; downloads fall back to jsDelivr.
+- **Full disk:** a command still runs when the state folder is full or read-only; its output then lives in
+  memory (`/run/fatllm-jobs`), and the audit log waits for room.
 - **Firewall:** `firewall()` in agent.py adds one accept rule for our port in ufw, firewalld, iptables or
   nftables (whichever blocks it), at install, before each start (`admin open-ports`) and every ten
   minutes; `/var/lib/fatllm/firewall.json` lists the rules so that they are removed on a port change or
-  uninstall. It never touches other rules, defaults or SSH.
+  uninstall. It never touches other rules, defaults or SSH; when the owner has a rule of their own for the
+  port (only some addresses may use it) it stays as it is and doctor reports it as "limited".
 - **Settings file** `/etc/fatllm/fatllm.env` is read by systemd *and* sourced by bash: no spaces in values.
 - **Keys:** `/etc/fatllm/keys.json` (0600, flock, reloaded on change): named keys with expiry, nodes,
   pending joins. A v1 `FATLLM_TOKEN` is migrated as key `main`. A key may be read-only (`"ro": true`,
   `fatllm keys add NAME --read-only`; the panel hides what it cannot do): the agent refuses /run, /file writes, /job kill, /admin and the
-  MCP run_command/write_file tools for it (403) — a safe key to hand a weaker agent.
+  MCP run_command/write_file tools for it (403), hides the settings and state folders, and stars out every
+  key and token in what it reads: a safe key to hand a weaker agent.
 - **Local admin:** the hub writes a root-only `/var/lib/fatllm/cli.token`; `fatllm` (through
   `agent.py admin api ...`) sends it as a Bearer header from 127.0.0.1, so the CLI keeps working
   when the main key is expired or rotated, and no secret appears in a process list.
@@ -108,8 +119,8 @@ on the hub (it checks service, port, firewall, address, certificate, disk, serve
 
 ## Files
 - `install.sh`: hub installer; never asks anything (re-runs itself with sudo). Options `--port N|random`,
-  `--cert`, `--domain`, `--email`, `--expire`, `--new-key`, `--ip`, `--name`, `--name-host`, `--no-name`,
-  `--local` (this checkout). Re-running keeps
+  `--cert`, `--domain`, `--email`, `--expire`, `--new-key`, `--ip` (kept for later runs; `--ip auto` finds
+  it by itself again), `--name`, `--name-host`, `--no-name`, `--local` (this checkout). Re-running keeps
   keys, port and servers. A node refuses it (`fatllm leave` first).
 - `server/agent.py`: hub and node (Python 3.6+, standard library only); docstring lists the HTTP API.
   `agent.py admin ...` = key-store chores for `fatllm` (token, show, keys, add, remove, rotate, expire,
@@ -130,7 +141,7 @@ on the hub (it checks service, port, firewall, address, certificate, disk, serve
   off/on, leave.
 - `srv`: client. The agent serves it at `<key>/srv` with the key built in.
 - `.claude/settings.json`: allows `./srv`, `srv`, `~/srv` and the `fatllm` MCP tools without prompts,
-  and runs `.claude/session-start.sh`.
+  and runs `.claude/session-start.sh` (it gives up after `FATLLM_HOOK_SECONDS`, 45).
 
 ## Tests
 - `test/test_agent.py`: hub, a real node over TLS, srv, the `fatllm` CLI.

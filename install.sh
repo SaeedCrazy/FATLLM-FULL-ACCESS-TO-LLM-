@@ -352,7 +352,7 @@ fi
 
 # ------------------------------------------------------------------ port and address
 IP="$(public_ip || true)"
-if [ -z "$IP" ] || is_private "$IP"; then
+if [ -z "$IP_ARG" ] && { [ -z "$IP" ] || is_private "$IP"; }; then
   [[ "$OLD_HOST" =~ ^[0-9.]+$ ]] && IP="$OLD_HOST"
 fi
 if [ "$PORT" = random ]; then
@@ -461,10 +461,16 @@ rehome() {  # url [ca-pem-file]
   [ -n "${2:-}" ] && ca="$(cat "$2")"
   body="$("$PY" -c 'import json,sys; print(json.dumps({"url": sys.argv[1], "ca": sys.argv[2]}))' "$1" "$ca")"
   if out="$(agent_api POST /admin/servers/rehome "$body" 2>/dev/null)"; then
-    ok "Connected servers moved to $1"
     printf '%s' "$out" | "$PY" -c 'import json,sys
 for n, v in json.load(sys.stdin)["servers"].items():
-    if v != "moved": print("%s: %s" % (n, v))' 2>/dev/null | while IFS= read -r l; do warn "not moved: $l (join it again: fatllm add-server)"; done || true
+    print("%s %s" % (n, v))' 2>/dev/null | while read -r n v; do
+      if [ "$v" = moved ]; then ok "Server $n knows the new address"
+      else
+        warn "Server $n is offline: it does not know the"
+        warn "new address yet. If it does not come back by"
+        warn "itself: fatllm add-server $n"
+      fi
+    done || true
   else
     warn "Could not tell the connected servers about the new address; join them again: fatllm add-server NAME"
   fi
@@ -479,9 +485,9 @@ setup_direct() {  # the agent serves HTTPS itself with a long-lived self-signed 
   crt="$STATE/tls/cert.pem"; key="$STATE/tls/key.pem"
   local before=""
   [ -s "$crt" ] && before="$(openssl x509 -in "$crt" -noout -fingerprint -sha256 2>/dev/null || true)"
-  san="IP:$host"; want="IP Address:$host"
+  san="IP:$host"; want="Address:$host"
   if [ -s "$crt" ] && [ -s "$key" ] && openssl x509 -in "$crt" -noout -checkend 2592000 >/dev/null 2>&1 \
-      && openssl x509 -in "$crt" -noout -text 2>/dev/null | grep -qF "$want"; then
+      && openssl x509 -in "$crt" -noout -text 2>/dev/null | tr -s ', ' '\n' | grep -xF "$want" >/dev/null; then
     ok "Kept the certificate for $host"
   else
     cfg="$TMP/openssl.cnf"
