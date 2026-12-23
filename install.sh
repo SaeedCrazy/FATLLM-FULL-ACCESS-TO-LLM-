@@ -146,7 +146,7 @@ esac
 pkg_install() {
   if command -v apt-get >/dev/null 2>&1; then
     apt-get update -qq >/dev/null 2>&1 || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" >/dev/null
+    DEBIAN_FRONTEND=noninteractive DEBCONF_NOWARNINGS=yes apt-get install -y -qq "$@" >/dev/null
   elif command -v dnf >/dev/null 2>&1; then dnf install -y -q "$@" >/dev/null
   elif command -v yum >/dev/null 2>&1; then yum install -y -q "$@" >/dev/null
   elif command -v apk >/dev/null 2>&1; then apk add -q "$@" >/dev/null
@@ -160,7 +160,7 @@ command -v python3 >/dev/null 2>&1 || NEED="$NEED python3"
 command -v openssl >/dev/null 2>&1 || NEED="$NEED openssl"
 command -v tar >/dev/null 2>&1 || NEED="$NEED tar"
 os_pretty="$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '"' || true)"
-ok "System: ${os_pretty:-Linux} · $ARCH · $(hostname 2>/dev/null || echo server)"
+ok "System: ${os_pretty:-Linux} · $ARCH · $(uname -n)"
 if [ -n "$NEED" ]; then
   say "Installing:$NEED"
   # shellcheck disable=SC2086

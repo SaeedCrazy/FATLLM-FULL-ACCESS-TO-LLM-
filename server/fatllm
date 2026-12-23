@@ -173,6 +173,7 @@ show_key() {  # [key name]
     printf '  %s%s%s\n' "$C" "$url" "$R"
     ui_head "PANEL" "open it in your phone's browser"
     printf '  %s%s/panel%s\n' "$C" "$nurl" "$R"
+    note "Not opening (Iran)? Plain address + /panel"
     ui_head "MCP" "claude.ai / ChatGPT connector"
     printf '  %s/mcp\n' "$nurl"
   else
@@ -187,7 +188,9 @@ show_key() {  # [key name]
   echo
   ui_rule
   ui_kv "expires" "$exp"
-  ui_kv "gives" "root on all connected servers"
+  if adm keys | jq_py 'sys.exit(0 if [k for k in d if k["name"] == sys.argv[1] and k.get("ro")] else 1)' \
+    "${name:-$(main_key)}" 2>/dev/null; then ui_kv "gives" "a look only, no changes"
+  else ui_kv "gives" "root on all connected servers"; fi
   ui_kv "keep" "it secret, like a password"
   ui_rule
   if [ "${FATLLM_MODE:-direct}" != cert ] && [ -z "$nurl" ]; then
@@ -213,7 +216,7 @@ last_action() {
 
 show_status() {
   local bad=0 u n_keys mk
-  ui_head "STATUS" "hub \"${FATLLM_NAME:-main}\" $S_DOT_SEP $(hostname 2>/dev/null || echo server)"
+  ui_head "STATUS" "hub \"${FATLLM_NAME:-main}\" $S_DOT_SEP $(uname -n)"
   echo
   for u in $(units); do
     local label=agent; [ "$u" = fatllm-caddy ] && label=https
@@ -509,8 +512,8 @@ show_keys() {
   ui_head "KEYS" "full access, unless marked read-only"
   echo
   while IFS=$US read -r name exp kind last cur; do
-    if [ "$exp" = EXPIRED ]; then ui_dot bad "$name" "expired $S_DOT_SEP $kind"
-    else ui_dot good "$name" "$kind $S_DOT_SEP $exp $S_DOT_SEP used $last"; fi
+    if [ "$exp" = EXPIRED ]; then wrap_dot bad "$name" "expired $S_DOT_SEP $kind"
+    else wrap_dot good "$name" "$kind $S_DOT_SEP $exp $S_DOT_SEP used $last"; fi
     : "$cur"
   done < <(printf '%s' "$out" | jq_py '
 for k in d["keys"]:
@@ -668,14 +671,22 @@ hub_menu() {
       7) yes_no "New main key? The old one stops." && sub rotate; pause ;;
       8) echo
          printf '  %s1%s 1 hour  %s2%s 24 hours  %s3%s 7 days  %s4%s never\n' "$A" "$R" "$A" "$R" "$A" "$R" "$A" "$R"
-         case "$(ask "  Main key stops working after: ")" in
-           1) sub expire 1h ;; 2) sub expire 24h ;; 3) sub expire 7d ;; 4) sub expire never ;; *) note "Unchanged." ;;
+         t="$(ask "  Main key stops working after: ")"
+         case "$t" in
+           1) sub expire 1h ;; 2) sub expire 24h ;; 3) sub expire 7d ;; 4) sub expire never ;;
+           "") note "Unchanged." ;;
+           *) sub expire "$t" ;;            # typed: 12h, 30d
          esac
          pause ;;
       9) clear_screen; sub keys
          printf '  %s1%s add   %s2%s show   %s3%s remove   %s0%s back\n' "$A" "$R" "$A" "$R" "$A" "$R" "$A" "$R"
          case "$(ask "  Choose: ")" in
-           1) n="$(ask "  Name for the new key (e.g. gpt): ")"; [ -n "$n" ] && sub keys add "$n" ;;
+           1) n="$(ask "  Name for the new key (e.g. gpt): ")"
+              if [ -n "$n" ]; then
+                t="$(ask "  Works for (Enter = always, or 12h, 7d): ")"
+                if yes_no "Read-only? (it looks, changes nothing)"; then sub keys add "$n" ${t:+"$t"} --read-only
+                else sub keys add "$n" ${t:+"$t"}; fi
+              fi ;;
            2) n="$(ask "  Key name: ")"; [ -n "$n" ] && sub key "$n" ;;
            3) n="$(ask "  Key name to remove: ")"; [ -n "$n" ] && yes_no "Remove key $n?" && sub keys remove "$n" ;;
          esac
@@ -698,7 +709,8 @@ hub_menu() {
       12) sub doctor; pause ;;
       13) sub backup; pause ;;
       0 | q | Q | exit) clear_screen; exit 0 ;;
-      *) ;;
+      "") ;;
+      *) note "There is no option $ch."; sleep 1 ;;
     esac
   done
 }
@@ -726,7 +738,8 @@ node_menu() {
       4) sub doctor; pause ;;
       5) sub leave; pause; [ -f "$CONF" ] || exit 0 ;;
       0 | q | Q | exit) clear_screen; exit 0 ;;
-      *) ;;
+      "") ;;
+      *) note "There is no option $ch."; sleep 1 ;;
     esac
   done
 }

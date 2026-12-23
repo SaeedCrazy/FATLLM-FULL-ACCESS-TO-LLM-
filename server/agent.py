@@ -2186,7 +2186,7 @@ command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] || die "this 
 if ! command -v python3 >/dev/null 2>&1; then
   say "Installing python3"
   if command -v apt-get >/dev/null 2>&1; then apt-get update -qq </dev/null >/dev/null 2>&1 || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 </dev/null >/dev/null
+    DEBIAN_FRONTEND=noninteractive DEBCONF_NOWARNINGS=yes apt-get install -y -qq python3 </dev/null >/dev/null
   elif command -v dnf >/dev/null 2>&1; then dnf install -y -q python3 </dev/null >/dev/null
   elif command -v yum >/dev/null 2>&1; then yum install -y -q python3 </dev/null >/dev/null
   elif command -v apk >/dev/null 2>&1; then apk add -q python3 </dev/null >/dev/null
@@ -2333,7 +2333,8 @@ def join_command(join_token, hub_url):
     return need + (
         "for h in %s; do curl -fsSk --connect-timeout 10 --pinnedpubkey '%s' --resolve \"$h:%d:%s\" "
         "\"https://$h:%d/%s?sni=$h\" -o ~/.fatllm-join && break; done%s && bash ~/.fatllm-join "
-        "|| echo 'FATLLM: not joined; send this screen to your AI'"
+        "|| echo 'FATLLM: not joined. Error 404 above = this line was used or is too old: make a new one. "
+        "Anything else: send this screen to your AI'"
         % (" ".join(COVERS + [host]), pin, port, host, port, join_token, alt))
 
 
