@@ -239,6 +239,18 @@ const bad = (m) => { problems.push(m); };
       await tab(p, "home"); await p.evaluate(() => selectServer("iran")); await p.waitForTimeout(150); await p.evaluate(() => selectServer("main")); await p.waitForTimeout(1500);
       if (/iranhost/.test(await text(p, "#minis"))) bad("another server's numbers under the name " + await text(p, "#h-name"));
     });
+    await step("a command outlives a restart of its server's agent", async () => {
+      let first = true;
+      await p.route(/\/job\//, (r) => {
+        if (!first) return r.continue();
+        first = false;
+        r.fulfill({ status: 503, json: { error: "server main restarted its agent; ask for job x again" } });
+      });
+      await tab(p, "term"); await p.fill("#t-cmd", "echo begin; sleep 3; echo finished; exit 7"); await p.click("#t-run");
+      await p.waitForFunction(() => /finished[\s\S]*✗ exit 7/.test(document.querySelector("#t-out").innerText), null, { timeout: 15000 });
+      if (first) bad("the panel never asked for the job");
+      await p.unroute(/\/job\//);
+    });
     await step("a command outlives a long cut", async () => {
       await tab(p, "term"); await p.fill("#t-cmd", "echo begin; sleep 2; echo end; exit 4"); await p.click("#t-run"); await p.waitForTimeout(500);
       await p.evaluate(() => { const real = window.setTimeout; window.setTimeout = (f, ms, ...a) => real(f, Math.min(ms, 40), ...a); });   // hurry

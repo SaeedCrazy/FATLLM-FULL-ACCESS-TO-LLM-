@@ -62,20 +62,20 @@ on the hub (it checks service, port, firewall, address, certificate, disk, serve
   panel) and die on first contact.
 - **Getting out of filtered networks (Iran):** a TLS connection to a bare IP carries no name (SNI), and
   filters reset it (curl error 35 "Connection reset by peer" right after the hello). A pinned hub is
-  verified by its certificate alone, so nodes send a cover name instead: the join line loops over
-  `COVERS` (`FATLLM_COVERS` on the hub; default www.speedtest.net, www.digikala.com, www.google.com,
+  verified by its certificate alone, so nodes send a cover name instead: the join line loops over `COVERS`
+  (`FATLLM_COVERS` on the hub; default www.speedtest.net, www.digikala.com, www.google.com,
   www.microsoft.com) and then the bare address, with `--resolve`, and passes the name that worked as
   `?sni=`. The node (`HubLink`) starts with it (`FATLLM_HUB_SNI`), moves to the next route after two
-  failures in a row and writes the working name back. Routes in order: the hub's address with each name,
-  the bare address, the by-name address on 443 (`FATLLM_HUB_ALT`, dialled at the hub's own IP, no DNS),
-  the address before the last move (`FATLLM_HUB_PREV`); every 10 minutes it tries to go home to the
-  first. A dead connection is noticed by the hub's heartbeats (`beat`), requests a node does not confirm
-  (`got`) are sent again, and the node drops the ones it has already seen. Uploads to a node go in pieces
-  that fit the speed of the line. Each server needs its own join line: when a copied server polls with the
-  same node token, the hub keeps the first, refuses the second (409) and says so in the servers list and
-  doctor. `FATLLM_PROXY` (or https_proxy when the line is run) sends the node through a local HTTP proxy
-  such as a VPN client. A failed join line prints curl's reason for every name it tried: that output says
-  what the network blocks.
+  failures in a row and writes the working name back. Routes in order: the hub's address with each name, the
+  bare address, the by-name address on 443 (`FATLLM_HUB_ALT`, dialled at the hub's own IP, no DNS), the
+  address before the last move (`FATLLM_HUB_PREV`); every 10 minutes it tries to go home to the first. A
+  dead connection is noticed by the hub's heartbeats (`beat`), requests a node does not confirm (`got`) are
+  sent again, and the node drops the ones it has already seen. Uploads to a node go in pieces that fit the
+  speed of the line. Each server needs its own join line: when a copied server polls with the same node
+  token, the hub keeps the first, refuses the second (409) and says so in the servers list and doctor (one
+  poll that arrives late from the run before a restart is not taken for that). `FATLLM_PROXY` (or
+  https_proxy when the line is run) sends the node through a local HTTP proxy such as a VPN client. A failed
+  join line prints curl's reason for every name it tried: that output says what the network blocks.
 - **By name on 443** (`FATLLM_NAME_URL`, `FATLLM_BYNAME` auto|on|off): AI agents in the cloud reach only
   `https://<name>:443`, so the hub also answers at `https://fat.<ip>.sslip.io` through a Caddy in front
   of the agent (public certificate, so the claude.ai/ChatGPT connector works too). install.sh
@@ -94,12 +94,17 @@ on the hub (it checks service, port, firewall, address, certificate, disk, serve
   waits for it, the hub answers 503 at once and the caller asks again for the same id. Jobs write output
   and exit code to files under `/var/lib/fatllm/jobs`; a restarted agent adopts the ones still running
   (`adopt_jobs`, `KillMode=process`), so the exit code is right after an update.
+- **Which nodes need an update:** by version and by the hash of agent.py (`BUILD`), so raise `VERSION` for every
+  release but a forgotten one still reaches the nodes.
+- **Hub got a new address:** `rehome` tells the online nodes before the move. One that was offline and comes
+  back by another way (by name, or the owner's own name through DNS) is told by `follow_hub`; else it needs a
+  new join line under the same name.
 - **Updates that cannot break it:** install.sh keeps the version before and puts it back when the new
   one does not answer (`roll_back`); a node's `op_update` leaves a watcher (`UPDATE_WATCH`) that restores
   the old files when the node is not connected within 3 minutes. The installer keeps its own copy in
   `/opt/fatllm/src`, so `fatllm port/mode/name` need no download; downloads fall back to jsDelivr.
 - **Full disk:** a command still runs when the state folder is full or read-only; its output then lives in
-  memory (`/run/fatllm-jobs`), and the audit log waits for room.
+  memory (`/run/fatllm-jobs`, a 64 MB tmpfs of its own, 16 MB per command), and the audit log waits for room.
 - **Firewall:** `firewall()` in agent.py adds one accept rule for our port in ufw, firewalld, iptables or
   nftables (whichever blocks it), at install, before each start (`admin open-ports`) and every ten
   minutes; `/var/lib/fatllm/firewall.json` lists the rules so that they are removed on a port change or
@@ -108,9 +113,11 @@ on the hub (it checks service, port, firewall, address, certificate, disk, serve
 - **Settings file** `/etc/fatllm/fatllm.env` is read by systemd *and* sourced by bash: no spaces in values.
 - **Keys:** `/etc/fatllm/keys.json` (0600, flock, reloaded on change): named keys with expiry, nodes,
   pending joins. A v1 `FATLLM_TOKEN` is migrated as key `main`. A key may be read-only (`"ro": true`,
-  `fatllm keys add NAME --read-only`; the panel hides what it cannot do): the agent refuses /run, /file writes, /job kill, /admin and the
-  MCP run_command/write_file tools for it (403), hides the settings and state folders, and stars out every
-  key and token in what it reads: a safe key to hand a weaker agent.
+  `fatllm keys add NAME --read-only`; the panel hides what it cannot do): the agent refuses /run, /file
+  writes, /job kill, /admin and the MCP run_command/write_file tools for it (403), hides the settings and
+  state folders, and stars out every key and token in what it reads: a safe key to hand a weaker agent.
+  Nodes older than 2.2 do not hide keys, so the hub does not pass a read-only key's reads to them until they
+  are updated.
 - **Local admin:** the hub writes a root-only `/var/lib/fatllm/cli.token`; `fatllm` (through
   `agent.py admin api ...`) sends it as a Bearer header from 127.0.0.1, so the CLI keeps working
   when the main key is expired or rotated, and no secret appears in a process list.

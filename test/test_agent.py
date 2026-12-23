@@ -840,7 +840,10 @@ class LinkTest(unittest.TestCase):
         def by_name(sslobj, name, ctx):          # a network that cuts one name, like a filter would
             seen.append(name)
             return ssl.ALERT_DESCRIPTION_HANDSHAKE_FAILURE if name == "blocked.example" else None
-        sctx.sni_callback = by_name
+        if hasattr(sctx, "sni_callback"):
+            sctx.sni_callback = by_name
+        else:                                    # Python 3.6
+            sctx.set_servername_callback(by_name)
         srv = socket.socket()
         srv.bind(("127.0.0.1", 0))
         srv.listen(8)
@@ -916,6 +919,27 @@ class LinkTest(unittest.TestCase):
 # =============================================================================================== keys store
 
 class StoreTest(unittest.TestCase):
+    def test_log_on_a_server_without_a_language(self):
+        """Python 3.6 (or newer without its UTF-8 help) in the C locale: a Persian command is no end."""
+        tmp = tempfile.mkdtemp()
+        try:
+            with open(os.path.join(tmp, "audit.log"), "w", encoding="utf-8") as f:
+                for cmd in ("echo one", "echo سلام", "echo three"):
+                    f.write(json.dumps({"t": "2026-01-01T00:00:00Z", "a": "run", "on": "main", "cmd": cmd},
+                                       ensure_ascii=False) + "\n")
+                f.write('{"t": "2026-01-01T00:00:00Z", "a": "run", "on": "main", "cmd": "half \\ud83d emoji"}\n')
+                f.write('{"t": "2026-01-01T00:00:00Z", "a": "run", "on": "main", "cmd": "echo four"}\n')
+            env = dict(os.environ, FATLLM_LOG_DIR=tmp, FATLLM_STATE_DIR=tmp, LC_ALL="C", PYTHONUTF8="0",
+                       PYTHONCOERCECLOCALE="0")
+            env.pop("FATLLM_UTF8", None)
+            p = subprocess.run([sys.executable, AGENT, "admin", "log", "10"], env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            for word in ("one", "سلام", "three", "half", "four"):
+                self.assertIn(word, p.stdout.decode("utf-8"))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_v1_key_migrates_and_admin_cli(self):
         tmp = tempfile.mkdtemp()
         try:

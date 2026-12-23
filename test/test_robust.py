@@ -92,6 +92,33 @@ class ReadOnlyKeyTest(HubCase):
     def tearDown(self):
         self.c.json("/admin/keys/remove", {"name": "looker"})
 
+    def test_a_server_with_an_older_agent_is_not_asked(self):
+        """It would not hide the keys in what it answers."""
+        a = load_agent("fatllm_agent_old_node", FATLLM_KEYS=self.keys)
+        a.STORE.node = lambda name: {"name": name}
+        asked = []
+        lk = a.link_for("iran")
+
+        class Answered(list):
+            def append(self, item):
+                asked.append(item["op"])
+                ev, box = lk.pending.pop(item["rid"])
+                box.update(ok=True, data={})
+                ev.set()
+        lk.queue = Answered()
+        lk.last_seen = time.time()
+        for version, ok in (("2.0.0", False), ("2.1.0", False), (None, False), ("2.2.0", True), ("3.0", True)):
+            lk.info = {"version": version}
+            for op in ("job", "jobs", "read"):
+                del asked[:]
+                try:
+                    a.call("iran", op, {"id": "aabbccdd", "path": "/x"}, {"ro": True})
+                except a.OpError as e:
+                    self.assertEqual(e.code, 403)
+                self.assertEqual(bool(asked), ok, (version, op))
+                a.call("iran", op, {"id": "aabbccdd", "path": "/x"}, {})     # the full key may
+                self.assertEqual(asked[-1:], [op])
+
     def test_it_never_sees_what_would_make_it_a_full_key(self):
         link = os.path.join(self.files, "innocent.txt")
         os.symlink(self.keys, link)
@@ -340,6 +367,12 @@ class FullDiskTest(unittest.TestCase):
             r = json.loads(body)
             self.assertEqual((code, r["exit_code"], r["output"]), (200, 4, "it runs\n"), r)
             self.assertIn("disk", r["note"])
+            for _ in range(5):                      # a lot of output does not take all the memory
+                r = json.loads(c.call("/run?json=1&wait=30", b"yes a line | head -c 40000000", "POST")[2])
+                self.assertIn("only the first", r["note"])
+                self.assertLess(sum(os.path.getsize(os.path.join(ram, n)) for n in os.listdir(ram)), 70 << 20)
+            r = json.loads(c.call("/run?json=1", b"echo next", "POST")[2])
+            self.assertEqual((r["exit_code"], r["output"]), (0, "next\n"))
             slow = json.loads(c.call("/run?json=1&wait=0", b"sleep 4; echo late; exit 5", "POST")[2])["job"]
             proc.terminate()
             proc.wait(5)
@@ -781,6 +814,23 @@ class SrvTest(HubCase):
             with open(os.path.join(home, ".fatllm-key")) as f:
                 self.assertEqual(f.read().strip(), k)                   # the key stays as it was given
             self.assertEqual(self.srv("exit 6", home=home, key=None, env=env)[::2], (6, ""))
+            # a line that drops again and again, but moves forward: no reason to change the address
+            big = os.path.join(tmp, "big")
+            with open(big, "wb") as f:
+                f.write(os.urandom(3 << 20))
+            ways(True, True)
+            cut = CutProxy(by_name.port, 1 << 20)
+            with open(os.path.join(home, ".curlrc"), "a") as f:
+                f.write('connect-to = "my.example.org:443:127.0.0.1:%d"\n' % cut.port)
+            with open(os.path.join(home, ".curlrc")) as f:
+                lines = f.read().splitlines()
+            with open(os.path.join(home, ".curlrc"), "w") as f:
+                f.write("\n".join([lines[0], lines[2]]) + "\n")
+            rc, _, err = self.srv("get", big, os.path.join(tmp, "copy"), home=home, key=None, env=env)
+            self.assertEqual(rc, 0, err)
+            self.assertIn("connection dropped", err)
+            self.assertNotIn("out of reach", err)
+            cut.sock.close()
             ways(True, False)
             rc, out, err = self.srv("exit 7", home=home, key=None, env=env)
             self.assertEqual(rc, 7, err)
@@ -1218,6 +1268,27 @@ class NodeTroubleTest(unittest.TestCase):
         other = b if used[0] is a else a
         self.assertIn("another machine", states[other]["error"])
 
+    def test_a_late_poll_is_not_a_second_machine(self):
+        """A poll of the run before the restart was stuck on the way and arrives after the new run's."""
+        a = load_agent("fatllm_agent_late")
+        lk = a.NodeLink("iran")
+
+        def poll(instance):
+            r = lk.admit(instance, "1.2.3.4")
+            if r:
+                lk.last_seen = time.time()
+            return r
+        self.assertTrue(poll("old"))
+        self.assertTrue(poll("new"))
+        self.assertIsNone(poll("old"))              # once more, late
+        self.assertTrue(poll("new"))
+        self.assertEqual(lk.note(), "")
+        for _ in range(3):                          # it goes on: it is alive, so there are two
+            last = poll("old")
+        self.assertTrue(last)
+        self.assertIn("another machine", lk.note())
+        self.assertIs(poll("new"), False)
+
     def test_a_restart_is_not_a_second_machine(self):
         self.start_hub()
         self.join()
@@ -1270,6 +1341,16 @@ class NodeTroubleTest(unittest.TestCase):
         self.assertIn(b"do not start it again", body)
         entries = json.loads(self.c.call("/audit?json=1&on=iran")[2])["entries"]
         self.assertEqual(len([e for e in entries if e.get("job") == jid]), 1)
+
+    def test_an_update_whose_answer_got_lost_in_the_restart(self):
+        a = load_agent("fatllm_agent_lost_answer", FATLLM_KEYS=os.path.join(self.tmp, "keys.json"))
+        lk = a.link_for("iran")
+
+        def lost(name, op, args, ctx):
+            threading.Timer(0.5, lambda: setattr(lk, "info", {"version": a.VERSION, "build": a.BUILD})).start()
+            raise a.Restarted(503, "server iran restarted its agent; try again")
+        a.call = lost
+        a.update_node("iran", {}, {})               # it runs the new program: that is what counts
 
     def test_checkup_tries_all_ways_at_once(self):
         a = load_agent("fatllm_agent_ways", FATLLM_ROLE="node", FATLLM_HUB=self.url, FATLLM_NODE_TOKEN="node_x",
@@ -1436,6 +1517,20 @@ class NodeTroubleTest(unittest.TestCase):
                 return 'VERSION = "%s"' % VERSION in f.read()
         self.assertTrue(wait_until(updated, 20))
         self.assertFalse(self.node().get("update_waiting"))
+
+    def test_another_build_with_the_same_version_is_updated_too(self):
+        self.start_hub()
+        self.join()
+        self.assertEqual(self.c.json("/admin/servers/update", {})[1]["servers"], {"iran": "offline"})
+        path = os.path.join(self.app, "agent.py")
+        with open(path, "a") as f:
+            f.write("# another build\n")
+        self.start(self.node_env)
+
+        def updated():
+            with open(path) as f:
+                return "# another build" not in f.read()
+        self.assertTrue(wait_until(updated, 20))
 
     def test_an_update_that_does_not_work_is_undone(self):
         path, pidfile = os.path.join(self.app, "agent.py"), os.path.join(self.tmp, "pid")

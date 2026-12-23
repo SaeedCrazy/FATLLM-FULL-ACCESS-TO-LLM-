@@ -299,8 +299,8 @@ get_file() {  # REMOTE LOCAL: continues where it stopped when the connection dro
     esac
     rm -f "$part-more"
     [ "$rcode" != 0 ] || break
-    [ "$(size_of "$part")" -le "$have" ] || { tries=0 delay=1 SWITCHED=0; }     # it moves forward: go on
-    if [ $((tries % 3)) = 0 ] && find_way "$rcode"; then continue; fi
+    if [ "$(size_of "$part")" -gt "$have" ]; then tries=0 delay=1 SWITCHED=0       # it moves forward: go on
+    elif [ $((tries % 3)) = 0 ] && find_way "$rcode"; then continue; fi
     tries=$((tries + 1))
     [ "$tries" -le "${SRV_TRIES:-6}" ] || { rm -f "$part"; die "the download stopped: $(explain "$rcode")"; }
     echo "srv: the connection dropped at $(size_of "$part") bytes; going on in ${delay}s" >&2

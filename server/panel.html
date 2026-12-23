@@ -725,13 +725,15 @@ async function apiJSON(path, opts) {
   const r = await api(path, opts);
   let data = null;
   try { data = await r.json(); } catch (e) { /* not json */ }
-  if (!r.ok) throw new Error(faErr((data && data.error) || ("خطای " + r.status), r.status));
+  if (!r.ok) throw Object.assign(new Error(faErr((data && data.error) || ("خطای " + r.status), r.status)), { status: r.status });
   return data;
 }
 const post = (path, body) => apiJSON(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
 function faErr(msg, code) {
   if (/is offline|went offline/.test(msg)) return "این سرور الان آفلاین است؛ هر وقت به هاب برسد خودش وصل می‌شود";
   if (/did not answer within/.test(msg)) return "سرور دیر جواب داد؛ دستور آن‌جا ادامه دارد";
+  if (/restarted its agent/.test(msg)) return "برنامه‌ی این سرور ری‌استارت شد؛ دستور آن‌جا ادامه دارد";
+  if (/does not hide keys/.test(msg)) return "نسخه‌ی این سرور قدیمی است؛ با کلید فقط‌خواندنی اول باید به‌روز شود";
   if (code === 429) return "دستورهای در حال اجرا زیاد است؛ کمی صبر کن";
   if (/read-only/.test(msg)) return "این کلید فقط‌خواندنی است";
   if (/already exists/.test(msg)) return "این اسم از قبل هست؛ اسم دیگری بده";
@@ -1132,7 +1134,7 @@ const running = new Map();          // job id -> {on, name, cmd, t}: what this p
 // the same, not asked for right now: from before a reload, or the connection was gone for too long
 const unsure = new Map(store.get("running", []).filter((j) => Date.now() - j.t < 86400000).map((j) => [j.id, j]));
 const keepRunning = () => store.set("running", [...unsure, ...running].map(([id, j]) => Object.assign({}, j, { id })));
-const cut = (e) => /اتصال|آفلاین|دیر جواب|خطای 50[234]/.test(e.message);      // worth asking again
+const cut = (e) => [502, 503, 504].includes(e.status) || /اتصال/.test(e.message);      // worth asking again
 const termDir = (name) => store.get("cwd:" + (name || (curServer() || {}).name || ""), "") || "~";
 function termAppend(node) {
   const dim = out.querySelector(":scope > .dim"); if (dim && out.children.length === 1) dim.remove();

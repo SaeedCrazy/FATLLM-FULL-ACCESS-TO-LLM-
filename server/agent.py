@@ -58,7 +58,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import TCPServer, ThreadingMixIn
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 ENV = os.environ.get
 ROLE = ENV("FATLLM_ROLE", "hub").strip() or "hub"
@@ -124,7 +124,8 @@ MAX_RUNNING = 64
 MAX_CONNECTIONS = 600
 MAX_FROM_ONE = 200         # of them from one address, so that one client cannot take them all
 MAX_LOG = int(ENV("FATLLM_MAX_LOG", "") or 2 << 30)     # a command that prints more than this is stopped
-MAX_RAM_LOG = 64 << 20     # the same for one that writes into memory
+RAM_SPACE = 64 << 20       # memory for the output of all commands while the disk is full
+MAX_RAM_LOG = 16 << 20     # of it for one command
 KEEP_DONE_JOBS = 6 * 3600
 PART_TTL = 6 * 3600
 FAIL_LIMIT = 30            # bad-key requests per IP per 10 minutes
@@ -140,6 +141,11 @@ MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 JOB_ID = re.compile(r"^[0-9a-f]{8,32}$")
 NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$")
 
+try:
+    with open(os.path.abspath(__file__), "rb") as _f:
+        BUILD = hashlib.sha256(_f.read()).hexdigest()[:12]      # two builds can carry one version number
+except OSError:
+    BUILD = ""
 INSTANCE = secrets.token_hex(8)      # this run of the agent: tells a node from a copy of it (a cloned disk)
 LOCK = threading.Lock()
 JOBS = {}
@@ -152,6 +158,10 @@ class OpError(Exception):
         Exception.__init__(self, message)
         self.code = code
         self.message = message
+
+
+class Restarted(OpError):
+    """The node's agent was restarted while a call waited for its answer."""
 
 
 # ============================================================================= helpers
@@ -368,7 +378,7 @@ def uptime_secs():
 def brief():
     mem = meminfo()
     return {"hostname": socket.gethostname(), "os": os_name(), "kernel": platform.release(),
-            "arch": platform.machine(), "cpus": os.cpu_count() or 1, "version": VERSION,
+            "arch": platform.machine(), "cpus": os.cpu_count() or 1, "version": VERSION, "build": BUILD,
             "mem_total": mem.get("MemTotal"), "uptime_s": uptime_secs()}
 
 
@@ -692,6 +702,33 @@ def disk_is_full(folder, need=1 << 20):
     return (s.f_bfree if os.geteuid() == 0 else s.f_bavail) * s.f_frsize < need
 
 
+def memory_room():
+    """The folder in memory, with room for one more command: the output of finished ones goes first."""
+    ensure_dirs(RAM_JOBS_DIR)
+    if RAM_JOBS_DIR.startswith("/run/") and os.geteuid() == 0 and not os.path.ismount(RAM_JOBS_DIR) \
+            and not os.listdir(RAM_JOBS_DIR):       # a small space of its own: the rest of /run stays free
+        tool("mount", "-t", "tmpfs", "-o", "size=%d,mode=700,nosuid,nodev" % RAM_SPACE, "fatllm", RAM_JOBS_DIR)
+    with LOCK:
+        jobs = sorted((j for j in JOBS.values() if j.folder == RAM_JOBS_DIR and j.done.is_set()),
+                      key=lambda j: j.ended or 0)
+    for shorten in (True, False):
+        for job in jobs:
+            used = 0
+            for name in os.listdir(RAM_JOBS_DIR):
+                try:
+                    used += os.stat(os.path.join(RAM_JOBS_DIR, name)).st_blocks * 512
+                except OSError:
+                    pass
+            if used < RAM_SPACE * 3 // 4 and not disk_is_full(RAM_JOBS_DIR, 2 << 20):
+                return
+            if shorten:
+                job.shorten(1 << 16)
+            else:
+                with LOCK:
+                    JOBS.pop(job.id, None)
+                job.forget()
+
+
 class Job(object):
     """One command. On disk: ID.log (output), ID.json (what it is), ID.exit (its exit code); from
     these an agent that restarted picks its running and finished commands up again."""
@@ -738,7 +775,7 @@ class Job(object):
         if self.folder == RAM_JOBS_DIR:
             return False
         try:
-            ensure_dirs(RAM_JOBS_DIR)
+            memory_room()
         except OSError:
             return False
         self.folder = RAM_JOBS_DIR
@@ -868,8 +905,19 @@ class Job(object):
         self.ended = time.time()
         self._finished()
 
+    def shorten(self, most):
+        """Keep the beginning of the output only."""
+        try:
+            if os.path.getsize(self.log_path) > most:
+                os.truncate(self.log_path, most)
+                self.note = "the disk of this server is full: only the first %d KB of the output was kept" % (most >> 10)
+        except OSError:
+            pass
+
     def _finished(self):
         quiet_unlink(self.file("sh"))
+        if self.folder == RAM_JOBS_DIR:
+            self.shorten(MAX_RAM_LOG)
         self.over()
         secs = round(self.ended - self.started, 1)
         audit({"a": "done", "on": NAME, "job": self.id, "exit": self.exit_code, "secs": secs})
@@ -1005,7 +1053,7 @@ def sweep_parts(start=False):
 def housekeeping():
     """Every few seconds: stop commands whose output would fill the disk. Every ten minutes: is our
     port still open in this server's firewall? Hourly: remove leftovers."""
-    last, walls = 0, time.time()
+    last, walls, pause = 0, time.time(), 5
     while True:
         try:
             if time.time() - walls > 600:       # a firewall that was switched on or reloaded since
@@ -1021,6 +1069,7 @@ def housekeeping():
                 sweep_parts()
             with LOCK:
                 running = [j for j in JOBS.values() if not j.done.is_set()]
+            pause = 0.5 if any(j.folder == RAM_JOBS_DIR for j in running) else 5
             for j in running:
                 try:
                     size = os.path.getsize(j.log_path)
@@ -1031,7 +1080,7 @@ def housekeeping():
                     j.kill("stopped: it printed more than %d MB" % (most >> 20))
         except Exception as e:
             print("housekeeping: %s: %s" % (type(e).__name__, e), flush=True)
-        time.sleep(5)
+        time.sleep(pause)
 
 
 def orphan_result(jid, offset=0, masked=False):
@@ -1838,7 +1887,8 @@ def op_set_hub(a, ctx):
 def op_uninstall(a, ctx):
     audit({"a": "uninstall", "on": NAME, "key": ctx.get("who")})
     detached("sleep 2; systemctl disable --now fatllm; rm -f /etc/systemd/system/fatllm.service; "
-             "systemctl daemon-reload; rm -rf /opt/fatllm /etc/fatllm /var/lib/fatllm /var/log/fatllm /run/fatllm-jobs "
+             "systemctl daemon-reload; umount -l /run/fatllm-jobs 2>/dev/null; "
+             "rm -rf /opt/fatllm /etc/fatllm /var/lib/fatllm /var/log/fatllm /run/fatllm-jobs "
              "/usr/local/bin/fatllm /usr/local/bin/fatllm.old; [ ! -L /usr/bin/fatllm ] || rm -f /usr/bin/fatllm")
     return {"removed": True}
 
@@ -1886,6 +1936,7 @@ class NodeLink(object):
         self.instance = ""      # the run of the agent that polls; one that was replaced and still comes
         self.replaced = {}      # back is another machine with the same key (a copy of its disk)
         self.refused = {}
+        self.late = {}
         self.clash = None       # (time, address) of the last such poll
 
     def online(self):
@@ -1895,7 +1946,8 @@ class NodeLink(object):
 
     def admit(self, instance, ip):
         """False for a second machine that uses this server's name and key at the same time: commands
-        would run on one of the two at random."""
+        would run on one of the two at random. None = nothing to do for this poll: it comes from the run
+        before, maybe only late on its way. A run that is alive polls again at once."""
         if not instance:
             return True                     # an older agent does not say
         with self.cond:
@@ -1903,7 +1955,10 @@ class NodeLink(object):
                 if self.online() and instance in self.refused:
                     self.clash = (time.time(), ip)
                     return False
-                if self.online() and instance in self.replaced:       # it was not a restart: both are alive
+                if self.online() and instance in self.replaced:
+                    self.late[instance] = self.late.get(instance, 0) + 1
+                    if self.late[instance] < 4:
+                        return None
                     self.refused[self.instance] = time.time()
                     self.clash = (time.time(), ip)
                     print("two machines use the key of server %s" % self.name, flush=True)
@@ -1917,7 +1972,8 @@ class NodeLink(object):
                         box["restarted"] = True
                         ev.set()
                 self.refused.pop(instance, None)
-                for old in (self.replaced, self.refused):
+                self.late.pop(instance, None)
+                for old in (self.replaced, self.refused, self.late):
                     while len(old) > 20:
                         old.pop(min(old, key=old.get))
             self.replaced.pop(instance, None)
@@ -2002,6 +2058,14 @@ def remote_done(server, jid, code, secs):
         audit({"a": "done", "on": server, "job": jid, "exit": code, "secs": secs})
 
 
+def hides_keys(info):
+    """Agents before 2.2 do not hide keys in what they answer to a read-only key."""
+    try:
+        return tuple(int(x) for x in info["version"].split(".")[:2]) >= (2, 2)
+    except (KeyError, ValueError, AttributeError):
+        return False
+
+
 def remote_call(name, op, args, ctx):
     if STORE.node(name) is None:
         raise OpError(404, "no server named %s" % name)
@@ -2010,6 +2074,9 @@ def remote_call(name, op, args, ctx):
         ago = "never connected" if not lk.last_seen else "last seen %ds ago" % (time.time() - lk.last_seen)
         raise OpError(503, "server %s is offline (%s); it reconnects by itself when it can reach the hub"
                       % (name, ago))
+    if ctx.get("ro") and op in ("job", "jobs", "read") and not hides_keys(lk.info):
+        raise OpError(403, "server %s runs an older FATLLM that does not hide keys from a read-only key; "
+                           "update it first: fatllm update on the hub" % name)
     timeout = OP_TIMEOUTS.get(op, 45)
     if op in ("run", "job"):
         timeout += clamp(args.get("wait", DEFAULT_WAIT if op == "run" else 30), 0, MAX_WAIT, DEFAULT_WAIT)
@@ -2051,7 +2118,10 @@ def remote_call(name, op, args, ctx):
             hint = "ask for job %s again" % job
         else:
             hint = "try again"
-        raise OpError(503 if box.get("restarted") or not online else 504, "server %s %s; %s" % (name, state, hint))
+        text = "server %s %s; %s" % (name, state, hint)
+        if box.get("restarted"):
+            raise Restarted(503, text)
+        raise OpError(504 if online else 503, text)
     if not box.get("ok"):
         raise OpError(int(box.get("code") or 500), box.get("error") or "the server reported an error")
     return box.get("data")
@@ -2120,9 +2190,25 @@ def mark_update(name, wanted):
     STORE.modify(upd)
 
 
+def same_program(info):
+    """Does this node (or what it told us) run exactly the hub's program?"""
+    return (info.get("version"), info.get("build")) == (VERSION, BUILD)
+
+
+def update_node(name, files, ctx):
+    try:
+        call(name, "update", {"files": files}, ctx)
+    except Restarted:       # over a slow line the restart was faster than the answer
+        end = time.time() + 20
+        while not same_program(link_for(name).info):
+            if time.time() > end:
+                raise
+            time.sleep(0.2)
+
+
 def late_update(name):
     try:
-        call(name, "update", {"files": update_files()}, {"ip": "", "who": "@hub"})
+        update_node(name, update_files(), {"ip": "", "who": "@hub"})
     except OpError as e:
         audit({"a": "update-failed", "on": name, "detail": e.message})
 
@@ -3276,7 +3362,7 @@ class Handler(BaseHTTPRequestHandler):
                     mark_update(name, True)      # it gets the new version when it is back
                     return "offline"
                 mark_update(name, False)
-                call(name, "update", {"files": files}, self.ctx)
+                update_node(name, files, self.ctx)
                 return "updated"
             names = [n["name"] for n in STORE.data()["nodes"] if only in ("", n["name"])]
             if only and not names:
@@ -3288,7 +3374,10 @@ class Handler(BaseHTTPRequestHandler):
             def move(name):
                 if not link_for(name).online():
                     return "offline"
-                call(name, "set_hub", {"url": url, "ca": ca}, self.ctx)
+                try:
+                    call(name, "set_hub", {"url": url, "ca": ca}, self.ctx)
+                except Restarted:           # to use the new address: it has it
+                    pass
                 return "moved"
             return self.send_json(200, {"url": url, "servers": on_nodes(
                 [n["name"] for n in STORE.data()["nodes"]], move)})
@@ -3302,7 +3391,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/node/poll" and self.command == "POST":
             body = self.read_json(1 << 20)
             lk = link_for(name)
-            if not lk.admit(str(body.get("me") or "")[:32], self.client_ip()):
+            admitted = lk.admit(str(body.get("me") or "")[:32], self.client_ip())
+            if admitted is None:
+                return self.send_json(200, {"requests": [], "hub": NAME, "url": PUBLIC_URL, "alt": NAME_URL,
+                                            "beat": HEARTBEAT})
+            if not admitted:
                 return self.send(409, "another machine is connected with this server's name and key\n")
             with lk.cond:
                 first_contact = not lk.last_seen   # tested and set atomically, so two first polls don't both fire
@@ -3320,7 +3413,7 @@ class Handler(BaseHTTPRequestHandler):
                 audit({"a": "server-online", "on": name, "ip": self.client_ip()})
             if node.get("update") and isinstance(body.get("info"), dict):
                 mark_update(name, False)
-                if body["info"].get("version") != VERSION:
+                if not same_program(body["info"]):
                     threading.Thread(target=late_update, args=(name,), daemon=True).start()
 
             told = body.get("info") if isinstance(body.get("info"), dict) else {}
@@ -4114,7 +4207,8 @@ def admin(argv):
             else:
                 det = e.get("detail") or e.get("key") or ""
             det = str(det).replace("\x1f", " ").replace("\r", "").replace("\n", " \u23ce ")
-            print("\x1f".join((t[5:10], t[11:16], act, on, det)))   # unit separator: fields may be empty
+            line = "\x1f".join((t[5:10], t[11:16], act, on, det))    # unit separator: fields may be empty
+            print(line.encode("utf-8", "replace").decode("utf-8"))      # (half an emoji cannot be printed)
     elif cmd == "leave":                    # node: tell the hub to forget this server
         if ROLE != "node" or not HUB_URL or not NODE_TOKEN:
             raise OpError(400, "this server is not connected to a hub")
@@ -4171,6 +4265,7 @@ def utf8_names():
 
 
 def main():
+    utf8_names()
     if len(sys.argv) > 1 and sys.argv[1] == "admin":
         try:
             return admin(sys.argv[2:])
@@ -4178,7 +4273,6 @@ def main():
             sys.exit(e.message)
         except BrokenPipeError:
             sys.exit(0)
-    utf8_names()
     if ROLE == "node":
         return node_main()
     return hub_main()
