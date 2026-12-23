@@ -3,31 +3,37 @@
 #
 #   srv key <KEY>                    save the key (in ~/.fatllm-key) and test it
 #   srv '<command>'                  run a bash command as root on the hub, print output + [exit N]
-#   srv --on NAME '<command>'        run it on another server connected to the hub
-#   srv --all '<command>'            run it on every online server (hub + connected)
+#   srv --on NAME '<command>'        run it on another server connected to the hub (-s NAME)
+#   srv --all '<command>'            run it on every online server at once (hub + connected)
+#   srv --follow '<command>'         stay until it ends and show its output as it comes (-f)
 #   srv - <<'EOF' ... EOF            run a multi-line script from stdin
 #   srv servers                      the hub and its servers (online or not)
-#   srv job <id> [wait]              output/status of a command that was still running
+#   srv job <id> [wait]              output/status of a command that was still running (-f follows it)
 #   srv kill <id>                    stop it
 #   srv jobs | info | guide          recent commands | server facts | the full guide
-#   srv get <remote> [local]         download a file (no local name: print it)
+#   srv get <remote> [local]         download a file (no local name: print it); continues after a drop
 #   srv put <local> <remote> [mode]  upload a file
 #
-# --on NAME (-s NAME) picks one server; --all runs on all. These work with every command. The key comes from $FATLLM_KEY, else the
-# built-in key, else ~/.fatllm-key. Env: SRV_WAIT (seconds to wait, default 50), SRV_CWD.
-# If the connection drops, srv retries with the same job id: a command never runs twice.
-# Exit status: the remote command's exit code when it finished.
+# Options go before the command (srv --on NAME ls -a); --on also works after get, put, job, info...
+# The key comes from $FATLLM_KEY, else the built-in key, else ~/.fatllm-key.
+# Env: SRV_WAIT (seconds to wait for a command, default 50), SRV_CWD (its working directory).
+# If the connection drops, srv retries with the same job id: a command never runs twice. If the
+# address in the key is out of reach, it tries the hub's other one (by name on 443, or by IP).
+# Exit status: the remote command's own; 75 = still running (srv job ID); 2 = srv could not do it.
 set -euo pipefail
 
 BAKED_KEY=""
+BAKED_CERT=""
 KEY_FILE="${FATLLM_KEY_FILE:-$HOME/.fatllm-key}"
 CERT_FILE="${FATLLM_CERT_FILE:-$HOME/.fatllm-cert}"   # pinned self-signed certificate of the hub
+WAY_FILE="${KEY_FILE}-way"                            # which of the hub's two addresses works from here
 
 die() { echo "srv: $*" >&2; exit 2; }
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/srv.XXXXXX")" || die "could not make a temporary folder"
+trap 'rm -rf "${WORK:?}"' EXIT
 
-TLS=()
-[ -s "$CERT_FILE" ] && TLS=(--cacert "$CERT_FILE")
-rc() { if [ "${#TLS[@]}" -gt 0 ]; then curl "${TLS[@]}" "$@"; else curl "$@"; fi; }
+# ---------------------------------------------------------------- key, address, certificate
+KEY="" TLS=() ON="" HTTP="" WHY="" TRIED_OTHER=0
 
 clean_key() {  # the key out of a pasted line ("FATLLM key: https://.../fat_...", maybe + /mcp)
   local k="$1"
@@ -38,13 +44,124 @@ clean_key() {  # the key out of a pasted line ("FATLLM key: https://.../fat_..."
   fi
   printf '%s' "$k"
 }
+key_host() { local h="${1#*://}"; h="${h%%/*}"; case "$h" in \[*) h="${h%%]*}]" ;; *) h="${h%%:*}" ;; esac; printf '%s' "$h"; }
+key_port() { local h="${1#*://}"; h="${h%%/*}"; case "$h" in *:[0-9]*) printf '%s' "${h##*:}" ;; *) printf '443' ;; esac; }
+is_ip() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [ "${1#\[}" != "$1" ] || [ "$1" = localhost ]; }
+
+use_key() {  # address and certificate for the next requests
+  KEY="$1" TLS=()
+  is_ip "$(key_host "$KEY")" || return 0      # by name: a public certificate
+  if [ -n "$BAKED_CERT" ]; then
+    printf '%s\n' "$BAKED_CERT" > "$WORK/hub.pem"; TLS=(--cacert "$WORK/hub.pem")
+  elif [ -s "$CERT_FILE" ]; then TLS=(--cacert "$CERT_FILE"); fi
+}
 
 get_key() {
-  local k="${FATLLM_KEY:-}"
+  local k="${FATLLM_KEY:-}" from to
   [ -n "$k" ] || k="$BAKED_KEY"
   [ -n "$k" ] || { [ -s "$KEY_FILE" ] && k="$(cat "$KEY_FILE")"; }
   [ -n "$k" ] || die "no key. Run: srv key '<the key from fatllm on your server>'"
-  clean_key "$k"
+  k="$(clean_key "$k")"
+  if [ -s "$WAY_FILE" ] && read -r from to < "$WAY_FILE" && [ "$from" = "${k%/*}" ] && [ -n "$to" ]; then
+    k="$to/${k##*/}"
+  fi
+  use_key "$k"
+}
+
+other_address() {  # a hub answers at https://IP:9001 and, for the cloud, at https://fat.<ip>.sslip.io
+  local h; h="$(key_host "$1")"
+  if [[ "$h" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "${h#127.}" = "$h" ]; then
+    printf 'https://fat.%s.sslip.io/%s' "${h//./-}" "${1##*/}"
+  elif [[ "$h" =~ ^fat\.([0-9]+)-([0-9]+)-([0-9]+)-([0-9]+)\.sslip\.io$ ]]; then
+    printf 'https://%s.%s.%s.%s:9001/%s' "${BASH_REMATCH[@]:1:4}" "${1##*/}"
+  fi
+}
+
+curl_() { if [ "${#TLS[@]}" -gt 0 ]; then curl "${TLS[@]}" "$@"; else curl "$@"; fi; }
+answers() { curl_ -fsS --max-time 15 "$KEY/info" -o /dev/null 2>"$WORK/err"; }
+
+pin_cert() {  # a hub by IP has its own certificate: remember it at first contact
+  local h p; h="$(key_host "$KEY")" p="$(key_port "$KEY")"
+  is_ip "$h" || return 1
+  if command -v openssl >/dev/null 2>&1; then
+    printf '' | openssl s_client -connect "$h:$p" -servername "$h" 2>/dev/null \
+      | openssl x509 -outform pem > "$WORK/pin.pem" 2>/dev/null || true
+  fi
+  if [ ! -s "$WORK/pin.pem" ] && command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import ssl,sys; print(ssl.get_server_certificate((sys.argv[1].strip("[]"), int(sys.argv[2]))))' \
+      "$h" "$p" > "$WORK/pin.pem" 2>/dev/null || true
+  fi
+  [ -s "$WORK/pin.pem" ] || return 1
+  TLS=(--cacert "$WORK/pin.pem")
+  answers || { TLS=(); return 1; }
+  ( umask 077; cat "$WORK/pin.pem" > "$CERT_FILE" ) 2>/dev/null || return 0
+  TLS=(--cacert "$CERT_FILE")
+}
+
+# The address in use does not answer. Pin its certificate if that is all that is missing, else try
+# the hub's other address and remember it.
+find_way() {  # curl's exit code
+  [ "$TRIED_OTHER" = 0 ] || return 1
+  TRIED_OTHER=1
+  local first="$KEY" other
+  if [ "$1" = 60 ] && [ "${#TLS[@]}" = 0 ] && pin_cert; then return 0; fi
+  other="$(other_address "$first")"
+  [ -n "$other" ] || return 1
+  use_key "$other"
+  if answers || { [ "${#TLS[@]}" = 0 ] && pin_cert; }; then
+    echo "srv: ${first%/*} is out of reach from here; using ${KEY%/*}" >&2
+    ( umask 077; printf '%s %s\n' "${first%/*}" "${KEY%/*}" > "$WAY_FILE" ) 2>/dev/null || true
+    return 0
+  fi
+  use_key "$first"
+  return 1
+}
+
+explain() {  # curl's exit code -> a reason a person can use
+  local h; h="$(key_host "$KEY")"
+  if grep -qiE 'CONNECT.*(403|407)|response 403|proxy.*403' "$WORK/err" 2>/dev/null; then
+    echo "the network policy here blocks $h (allow it in the environment's network settings)"; return
+  fi
+  case "$1" in
+    6) echo "the name $h was not found" ;;
+    7) echo "nothing answers at $h port $(key_port "$KEY") (agent off, or the port is closed in a firewall)" ;;
+    28) echo "no answer in time from $h" ;;
+    35 | 52 | 56) echo "the connection to $h was cut" ;;
+    22) echo "the server behind $h does not answer (HTTP $HTTP)" ;;
+    60) if [ "${#TLS[@]}" -gt 0 ]; then echo "the hub shows another certificate than before; if you reinstalled it, run: srv key '<key>'"
+        else echo "the certificate of $h is not trusted"; fi ;;
+    *) echo "network error $1" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- one request, with retries
+# net OUT MAXTIME PATH [curl options]: body in OUT, headers in OUT.h, status in HTTP. Tries again
+# when the connection fails or a server in between answers 502/503/504. 1 = no answer (reason in WHY).
+net() {
+  local out="$1" max="$2" path="$3" tries=0 delay=1 rcode
+  shift 3
+  while :; do
+    rcode=0
+    HTTP="$(curl_ -sS --connect-timeout 15 --max-time "$max" -D "$out.h" -o "$out" -w '%{http_code}' "$@" "$KEY$path" \
+      2>"$WORK/err")" || rcode=$?
+    if [ "$rcode" = 0 ]; then
+      case "$HTTP" in 502 | 503 | 504) WHY="$(head -c 300 "$out" 2>/dev/null | tr '\n' ' ')" ;; *) return 0 ;; esac
+    else
+      WHY="$(explain "$rcode")"
+      if find_way "$rcode"; then continue; fi
+    fi
+    tries=$((tries + 1))
+    [ "$tries" -le "${SRV_TRIES:-6}" ] || return 1
+    echo "srv: ${WHY:-http $HTTP}; trying again in ${delay}s${ON:+ ($ON)}" >&2
+    sleep "$delay"; delay=$(( delay * 2 > 30 ? 30 : delay * 2 ))
+  done
+}
+header() { tr -d '\r' < "$1.h" 2>/dev/null | awk -F': *' -v n="$2" 'tolower($1)==n{v=$2} END{print v}'; }
+simple() {  # MAXTIME PATH [curl options]: a request whose answer is printed; 2 on an error
+  local t="$WORK/simple"
+  net "$t" "$@" || die "$WHY"
+  if [ "$HTTP" -ge 400 ]; then cat "$t" >&2; exit 2; fi
+  cat "$t"
 }
 
 urlenc() {
@@ -58,153 +175,196 @@ urlenc() {
   done
   printf '%s' "$out"
 }
-
-ON=""
 onq() { [ -n "$ON" ] && printf '&on=%s' "$(urlenc "$ON")"; return 0; }
 rand_id() { od -An -N6 -tx1 /dev/urandom | tr -d ' \n'; }
 
-# Run the command in file $1 on server $ON (global). Prints output, returns the remote exit code
-# (2 on an HTTP/give-up error). Retries with one job id when the connection drops or the hub
-# answers 502/503/504, so the command starts at most once.
-do_run() {
-  local body="$1" key wait id url tmp http code rcode why tries=0 delay=2
-  key="$(get_key)"
-  wait="${SRV_WAIT:-50}"
-  id="$(rand_id)"
-  tmp="$(mktemp -d)"
-  url="$key/run?wait=$wait&id=$id$(onq)"
-  [ -n "${SRV_CWD:-}" ] && url="$url&cwd=$(urlenc "$SRV_CWD")"
-  while :; do
-    rcode=0
-    http="$(rc -sS --max-time "$((wait + 120))" -D "$tmp/hdr" -o "$tmp/out" -w '%{http_code}' \
-      -H 'Content-Type: text/plain' --data-binary @"$body" "$url" 2>"$tmp/err")" || rcode=$?
-    if [ "$rcode" = 0 ] && [ "${http:-0}" -lt 500 ]; then break; fi
-    if [ "$rcode" = 0 ] && [ "$http" != 502 ] && [ "$http" != 503 ] && [ "$http" != 504 ]; then break; fi
-    tries=$((tries + 1))
-    if [ "$tries" -gt 6 ]; then
-      cat "$tmp/out" 2>/dev/null >&2 || true; cat "$tmp/err" >&2 || true; rm -rf "$tmp"
-      echo "srv: gave up after $tries tries (job $id)${ON:+ on $ON}. Check 'fatllm status' on the server." >&2
-      return 2
-    fi
-    why="http ${http:-none}"; [ "$rcode" != 0 ] && why="network error $rcode"
-    echo "srv: connection problem ($why); retrying in ${delay}s, job $id${ON:+ on $ON}" >&2
-    sleep "$delay"; delay=$(( delay * 2 > 30 ? 30 : delay * 2 ))
-  done
-  cat "$tmp/out"
-  code="$(tr -d '\r' < "$tmp/hdr" | awk -F': ' 'tolower($1)=="x-exit-code"{print $2}' | tail -1)"
-  rm -rf "$tmp"
-  if [ "${http:-200}" -ge 400 ]; then return 2; fi
-  [ -n "$code" ] && return "$code"
+# ---------------------------------------------------------------- commands
+# What became of a job, from the answer in $1: its exit code, 75 = still running, 2 = unknown.
+job_code() {
+  local code; code="$(header "$1" x-exit-code)"
+  if [ -n "$code" ]; then return "$code"; fi
+  case "$(header "$1" x-done)" in no) return 75 ;; unknown) return 2 ;; esac
+  if tail -n 1 "$1" | grep -q 'still running after'; then return 75; fi      # a 2.0 hub
   return 0
 }
 
-# Run a command (from stdin) on $ON. Exits with the remote exit code.
-run_stdin() {
-  local tmp code=0
-  tmp="$(mktemp -d)"; cat > "$tmp/body"
-  do_run "$tmp/body" || code=$?
-  rm -rf "$tmp"
-  exit "$code"
-}
-
-# Run a command (from stdin) on every online server (hub + connected), each with its own job id.
-# Exits non-zero if any server's command failed.
-fleet_run() {
-  local key tmp names n code=0 c
-  key="$(get_key)"
-  tmp="$(mktemp -d)"; cat > "$tmp/body"
-  if ! names="$(rc -fsS --max-time 30 "$key/servers" 2>/dev/null | awk 'NR>1 && ($2=="online"||$2=="hub"){print $1}')"; then
-    rm -rf "$tmp"; die "could not list servers (key wrong, hub off, or network policy?)"
-  fi
-  [ -n "$names" ] || { rm -rf "$tmp"; die "no servers are online"; }
-  for n in $names; do
-    printf '\n===== %s =====\n' "$n"
-    ON="$n" do_run "$tmp/body" || { c=$?; [ "$c" -gt "$code" ] && code=$c; }
+NL=1    # does the output shown so far end with a new line?
+show() { [ -s "$1" ] || return 0; cat "$1"; if [ -z "$(tail -c 1 "$1")" ]; then NL=1; else NL=0; fi; }
+last_line() { [ "$NL" = 1 ] || echo; echo "[${ON:+$ON · }$1]"; }
+follow_job() {  # ID OFFSET: print new output until the job ends, then its last line
+  local id="$1" at="$2" t code=0
+  t="$WORK/follow-$id"
+  while :; do
+    net "$t" 90 "/job/$id?raw=1&wait=20&offset=$at$(onq)" || { echo "srv: $WHY (job $id)" >&2; return 2; }
+    if [ "$HTTP" -ge 400 ]; then cat "$t" >&2; return 2; fi
+    [ -n "$(header "$t" x-next-offset)" ] || { cat "$t"; echo "srv: --follow needs a newer hub (fatllm update)" >&2; return 2; }
+    show "$t"
+    at="$(header "$t" x-next-offset)"
+    code=0; job_code "$t" || code=$?
+    if [ "$(header "$t" x-done)" != no ]; then
+      last_line "$([ "$(header "$t" x-done)" = yes ] && echo "exit $code" || echo "status unknown")"
+      return "$code"
+    fi
   done
-  rm -rf "$tmp"
-  exit "$code"
 }
 
-# Global options: --on NAME / -s NAME pick one server; --all runs on every online server.
-ARGS=() ALL=0
+# Run the command in file $1 on server $ON. Prints output, returns the remote exit code. One job id
+# for all tries, so the command starts at most once.
+do_run() {
+  local body="$1" id wait="${SRV_WAIT:-50}" t path code=0
+  id="$(rand_id)"; t="$WORK/run-$id"
+  [ "$FOLLOW" = 0 ] || wait=1
+  path="/run?wait=$wait&id=$id$(onq)"
+  [ "$FOLLOW" = 0 ] || path="$path&raw=1"
+  [ -z "${SRV_CWD:-}" ] || path="$path&cwd=$(urlenc "$SRV_CWD")"
+  if ! net "$t" "$((wait + 120))" "$path" -H 'Content-Type: text/plain' -H 'Expect:' --data-binary @"$body"; then
+    echo "srv: gave up${ON:+ on $ON}: ${WHY:-http $HTTP} (job $id). Check 'fatllm status' on the server." >&2
+    return 2
+  fi
+  if [ "$HTTP" -ge 400 ]; then cat "$t" >&2; return 2; fi
+  show "$t"
+  if [ "$FOLLOW" = 1 ] && [ "$(header "$t" x-done)" = no ]; then
+    follow_job "$id" "$(header "$t" x-next-offset)"; return
+  fi
+  job_code "$t" || code=$?
+  if [ "$FOLLOW" = 1 ] && [ -n "$(header "$t" x-next-offset)" ]; then last_line "exit $code"; fi
+  return "$code"
+}
+
+# The command in file $1 on every online server at the same time; the answers are printed one after
+# the other. Exits with the highest exit code.
+fleet_run() {
+  local names n code=0 c
+  net "$WORK/names" 30 /servers || die "could not list the servers: $WHY"
+  [ "$HTTP" -lt 400 ] || die "the hub refused the key (wrong, expired or rotated?)"
+  names="$(awk 'NR>1 && ($2=="online"||$2=="hub"){print $1}' "$WORK/names")"
+  [ -n "$names" ] || die "no servers are online"
+  for n in $names; do
+    ( trap - EXIT; ON="$n"; c=0; do_run "$1" >"$WORK/all-$n" 2>&1 || c=$?; echo "$c" > "$WORK/all-$n.code" ) &
+  done
+  for n in $names; do
+    while [ ! -s "$WORK/all-$n.code" ]; do sleep 0.1; done
+    printf '\n===== %s =====\n' "$n"
+    cat "$WORK/all-$n"
+    c="$(cat "$WORK/all-$n.code")"
+    [ "$c" -le "$code" ] || code="$c"
+  done
+  wait
+  exit "$code"
+}
+run_body() { if [ "$ALL" = 1 ]; then fleet_run "$WORK/body"; else do_run "$WORK/body"; fi; }
+
+get_file() {  # REMOTE LOCAL: continues where it stopped when the connection drops
+  local part="$2.srv-part" path tries=0 delay=1 rcode have out opts tag=""
+  path="/file?path=$(urlenc "$1")$(onq)"
+  [ ! -d "$2" ] || die "$2 is a folder; give a file name"
+  : > "$part" || die "cannot write $part"
+  while :; do
+    rcode=0 have="$(size_of "$part")" out="$part" opts=()
+    if [ "$have" != 0 ]; then
+      out="$part-more" opts=(-H "Range: bytes=$have-")
+      [ -z "$tag" ] || opts+=(-H "If-Range: $tag")
+    fi
+    HTTP="$(curl_ -sS --connect-timeout 15 --speed-limit 1 --speed-time 60 -D "$WORK/get.h" -o "$out" -w '%{http_code}' \
+      ${opts[@]+"${opts[@]}"} "$KEY$path" 2>"$WORK/err")" || rcode=$?
+    case "$HTTP" in
+      200 | 206)
+        [ -n "$tag" ] || tag="$(header "$WORK/get" etag)"
+        if [ "$out" != "$part" ]; then
+          if [ "$HTTP" = 206 ]; then cat "$out" >> "$part"; else tag="$(header "$WORK/get" etag)"; mv -f "$out" "$part"; fi
+        fi ;;
+      416) rcode=0 ;;                                   # nothing was missing
+      502 | 503 | 504 | 000 | '') [ "$rcode" != 0 ] || rcode=22; [ "$out" != "$part" ] || : > "$part" ;;
+      *) cat "$out" >&2; rm -f "$part" "$part-more"; exit 2 ;;
+    esac
+    rm -f "$part-more"
+    [ "$rcode" != 0 ] || break
+    if find_way "$rcode"; then continue; fi
+    [ "$(size_of "$part")" -le "$have" ] || { tries=0 delay=1; }     # it moves forward: go on
+    tries=$((tries + 1))
+    [ "$tries" -le "${SRV_TRIES:-6}" ] || { rm -f "$part"; die "the download stopped: $(explain "$rcode")"; }
+    echo "srv: the connection dropped at $(size_of "$part") bytes; going on in ${delay}s" >&2
+    sleep "$delay"; delay=$(( delay * 2 > 30 ? 30 : delay * 2 ))
+  done
+  mv -f "$part" "$2"
+  echo "saved $2 ($(size_of "$2") bytes)"
+}
+size_of() { wc -c < "$1" | tr -d ' '; }
+
+# ---------------------------------------------------------------- arguments
+ARGS=() ALL=0 FOLLOW=0 WORDS=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --on | -s | --server) ON="${2:-}"; [ -n "$ON" ] || die "usage: srv --on NAME ..."; shift 2 ;;
-    --on=*) ON="${1#--on=}"; shift ;;
-    --all | -a) ALL=1; shift ;;
-    *) ARGS+=("$1"); shift ;;
+    --on | -s | --server) ON="${2:-}"; [ -n "$ON" ] || die "usage: srv --on NAME ..."; shift 2; continue ;;
+    --on=*) ON="${1#--on=}"; shift; continue ;;
+    --follow | -f) [ -n "$WORDS" ] && [ "$WORDS" != job ] || { FOLLOW=1; shift; continue; } ;;
+    --all | -a) [ -n "$WORDS" ] || { ALL=1; shift; continue; } ;;
+    --) [ -n "$WORDS" ] || { shift; ARGS=("$@"); break; } ;;
   esac
+  ARGS+=("$1")
+  if [ -z "$WORDS" ]; then
+    WORDS="$1"
+    # after srv's own words --on may still follow; anything else is a command and stays as it is
+    case "$1" in job | kill | info | jobs | get | put) ;; *) shift; ARGS+=("$@"); break ;; esac
+  fi
+  shift
 done
 set -- "${ARGS[@]+"${ARGS[@]}"}"
 
 cmd="${1:-}"
 case "$cmd" in
-  "" | -h | --help | help)
-    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
-    ;;
+  "" | -h | --help | help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  key) ;;
+  *) get_key ;;
+esac
+case "$cmd" in
   key)
     [ -n "${2:-}" ] || die "usage: srv key '<key>'"
     shift; k="$(clean_key "$*")"
     [[ "$k" =~ ^https?://[^/]+/fat_[A-Za-z0-9_-]{20,}$ ]] || die "that does not look like a FATLLM key (https://host/fat_...)"
-    umask 077
-    rm -f "$CERT_FILE"; TLS=()
-    if ! curl -fsS --max-time 20 "$k/info" >/dev/null 2>&1; then
-      # Not a publicly trusted certificate: the hub's own (self-signed) one. Pin it.
-      hp="${k#*://}"; hp="${hp%%/*}"; khost="${hp%%:*}"; kport="${hp##*:}"; [ "$kport" = "$khost" ] && kport=443
-      if command -v openssl >/dev/null 2>&1; then
-        printf '' | openssl s_client -connect "$khost:$kport" -servername "$khost" 2>/dev/null \
-          | openssl x509 -outform pem > "$CERT_FILE" 2>/dev/null || true
-      fi
-      if [ -s "$CERT_FILE" ] && curl -fsS --max-time 20 --cacert "$CERT_FILE" "$k/info" >/dev/null 2>&1; then
-        TLS=(--cacert "$CERT_FILE"); echo "self-signed certificate pinned ($CERT_FILE)"
-      else
-        rm -f "$CERT_FILE"
-        die "the server did not answer, or its certificate could not be trusted (network policy? 'fatllm status' on the server?)"
-      fi
+    BAKED_CERT=""
+    [ ! -f "$CERT_FILE" ] || mv -f "$CERT_FILE" "$WORK/old-cert"      # a new key may be another hub
+    [ ! -f "$WAY_FILE" ] || mv -f "$WAY_FILE" "$WORK/old-way"
+    use_key "$k"
+    rcode=0; answers || rcode=$?
+    if [ "$rcode" != 0 ]; then
+      if [ "$rcode" = 22 ]; then die "the hub answers, but does not accept this key (expired or rotated? 'fatllm key' shows the current one)"; fi
+      reason="$(explain "$rcode")"
+      find_way "$rcode" || die "the server did not answer: $reason. Check 'fatllm status' on the server."
+      [ ! -s "$CERT_FILE" ] || echo "self-signed certificate pinned ($CERT_FILE)"
     fi
-    printf '%s\n' "$k" > "$KEY_FILE"
+    ( umask 077; printf '%s\n' "$KEY" > "$KEY_FILE" )
+    [ ! -f "$WAY_FILE" ] || mv -f "$WAY_FILE" "$WORK/way"             # the working address is saved itself
     echo "key saved in $KEY_FILE"
-    rc -fsS --max-time 20 "$k/servers" || die "saved, but the server did not answer"
+    simple 20 /servers
     ;;
-  -)
-    [ "$ALL" = 1 ] && fleet_run || run_stdin
-    ;;
-  servers)
-    rc -fsS --max-time 30 "$(get_key)/servers" || die "the server did not answer (key wrong or turned off? network policy?)"
-    ;;
+  -) cat > "$WORK/body"; run_body ;;
+  servers) simple 30 /servers ;;
   job)
     [ -n "${2:-}" ] || die "usage: srv job <id> [wait]"
-    rc -sS --max-time "$(( ${3:-30} + 90 ))" "$(get_key)/job/$2?wait=${3:-30}$(onq)"
+    if [ "$FOLLOW" = 1 ]; then follow_job "$2" 0; exit; fi
+    net "$WORK/job" "$(( ${3:-30} + 90 ))" "/job/$2?wait=${3:-30}$(onq)" || die "$WHY"
+    if [ "$HTTP" -ge 400 ]; then cat "$WORK/job" >&2; exit 2; fi
+    cat "$WORK/job"; job_code "$WORK/job"
     ;;
   kill)
     [ -n "${2:-}" ] || die "usage: srv kill <id>"
-    rc -sS -X POST "$(get_key)/job/$2/kill?x=1$(onq)"
+    simple 60 "/job/$2/kill?x=1$(onq)" -X POST
     ;;
-  info)
-    rc -fsS --max-time 60 "$(get_key)/info?x=1$(onq)" || die "the server did not answer (offline? key wrong? network policy?)"
-    ;;
-  jobs)
-    rc -sS --max-time 60 "$(get_key)/jobs?x=1$(onq)"
-    ;;
-  guide)
-    rc -sS --max-time 30 "$(get_key)/"
-    ;;
+  info) simple 60 "/info?x=1$(onq)" ;;
+  jobs) simple 60 "/jobs?x=1$(onq)" ;;
+  guide) simple 30 / ;;
   get)
     [ -n "${2:-}" ] || die "usage: srv get <remote path> [local path]"
-    if [ -n "${3:-}" ]; then
-      rc -fsS --retry 3 "$(get_key)/file?path=$(urlenc "$2")$(onq)" -o "$3" && echo "saved $3"
-    else
-      rc -sS "$(get_key)/file?path=$(urlenc "$2")$(onq)"
-    fi
+    if [ -n "${3:-}" ]; then get_file "$2" "$3"
+    else get_file "$2" "$WORK/stdout" >/dev/null; cat "$WORK/stdout"; fi
     ;;
   put)
     [ -n "${2:-}" ] && [ -n "${3:-}" ] || die "usage: srv put <local file> <remote path> [mode]"
     [ -f "$2" ] || die "no such local file: $2"
     q="path=$(urlenc "$3")$(onq)"
-    [ -n "${4:-}" ] && q="$q&mode=$4"
-    rc -sS --retry 3 -T "$2" "$(get_key)/file?$q"
+    [ -z "${4:-}" ] || q="$q&mode=$(urlenc "$4")"
+    simple 7200 "/file?$q" -T "$2" -H 'Expect:' --speed-limit 1 --speed-time 120
     ;;
-  *)
-    if [ "$ALL" = 1 ]; then printf '%s' "$*" | fleet_run; else printf '%s' "$*" | run_stdin; fi
-    ;;
+  *) printf '%s' "$*" > "$WORK/body"; run_body ;;
 esac

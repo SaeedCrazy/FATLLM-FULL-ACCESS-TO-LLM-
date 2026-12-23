@@ -77,7 +77,7 @@ ui_cmd() { printf '  %s%-22s%s %s%s%s\n' "$C" "$1" "$R" "$D" "$2" "$R"; }
 ui_dot() {  # ui_dot good|bad|warn|off "label" "value"
   local col="$G" sym="$S_DOT"
   case "$1" in bad) col="$RD" ;; off) col="$D" sym="$S_ODOT" ;; warn) col="$Y" ;; esac
-  printf '  %s%s%s %-10s %s\n' "$col" "$sym" "$R" "$2" "$3"
+  printf '  %s%s%s %-11s %s\n' "$col" "$sym" "$R" "$2" "$3"
 }
 
 ui_box() {  # ui_box COLOUR "short ASCII text" -> a rounded one-line box

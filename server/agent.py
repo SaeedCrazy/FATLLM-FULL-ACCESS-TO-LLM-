@@ -11,9 +11,9 @@ Two roles, one file (Python 3.6+, standard library only):
         networks that block inbound connections (e.g. a server in Iran reached from abroad).
 
 Every operation (run, job, kill, read, write, list, stats...) goes through one op layer, so
-"on this server" and "on that node" behave the same. Commands run as jobs with their output in a
-log file: they survive dropped connections and agent restarts, and a client that lost its
-connection asks for the same job id again instead of starting the command twice.
+"on this server" and "on that node" behave the same. Commands run as jobs with their output and
+exit code in files: they survive dropped connections and agent restarts, and a client that lost
+its connection asks for the same job id again instead of starting the command twice.
 
 Hub HTTP API (after the key; add ?on=<server> to target a node):
   GET  /                 usage guide for the AI (plain text)
@@ -23,6 +23,7 @@ Hub HTTP API (after the key; add ?on=<server> to target a node):
   GET  /jobs             recent commands
   GET  /file?path=       download a file / list a directory      PUT /file?path=  upload
   GET  /info  /stats     server facts                            GET /audit  activity log
+  GET  /doctor           check everything FATLLM needs and repair what is safe to repair
   GET  /srv              a small client script with the key built in
   GET  /panel            the owner's web panel
   POST /mcp              MCP server (Streamable HTTP, JSON answers)
@@ -44,6 +45,7 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import threading
@@ -53,9 +55,9 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 ENV = os.environ.get
 ROLE = ENV("FATLLM_ROLE", "hub").strip() or "hub"
@@ -84,6 +86,11 @@ LEGACY_EXPIRES = int(ENV("FATLLM_EXPIRES", "0") or 0)
 HUB_URL = ENV("FATLLM_HUB", "").strip().rstrip("/")
 NODE_TOKEN = ENV("FATLLM_NODE_TOKEN", "").strip()
 HUB_CA = ENV("FATLLM_HUB_CA", "").strip()
+# other ways to the same hub, used when the first one stops working: its by-name address on port 443
+# (told by the hub), and the address it had before it moved
+HUB_ALT = ENV("FATLLM_HUB_ALT", "").strip().rstrip("/")
+HUB_PREV = ENV("FATLLM_HUB_PREV", "").strip().rstrip("/")
+HUB_PREV_CA = ENV("FATLLM_HUB_PREV_CA", "").strip()
 HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$")
 HOSTPORT_RE = re.compile(r"^(\[[0-9A-Fa-f:.]{2,45}\]|[A-Za-z0-9.-]{1,253})(:\d{1,5})?$")
 # A pinned (self-signed) hub is checked by its certificate, not its name, so the node may put an
@@ -99,6 +106,7 @@ RESTART = ENV("FATLLM_RESTART", "systemctl restart fatllm")   # how a node resta
 
 JOBS_DIR = os.path.join(STATE_DIR, "jobs")
 SPOOL_DIR = os.path.join(STATE_DIR, "spool")
+PARTS_DIR = os.path.join(STATE_DIR, "parts")   # notes of half-finished uploads, so leftovers get removed
 AUDIT_LOG = os.path.join(LOG_DIR, "audit.log")
 CLI_TOKEN_FILE = os.path.join(STATE_DIR, "cli.token")   # lets `fatllm` on this server talk to the agent
 
@@ -109,10 +117,16 @@ MAX_COMMAND = 10 * 1024 * 1024
 MAX_JSON = 64 * 1024 * 1024
 CHUNK = 4 * 1024 * 1024    # file bytes per hub<->node message
 MAX_RUNNING = 64
+MAX_CONNECTIONS = 600
+MAX_LOG = int(ENV("FATLLM_MAX_LOG", "") or 2 << 30)     # a command that prints more than this is stopped
 KEEP_DONE_JOBS = 6 * 3600
+PART_TTL = 6 * 3600
 FAIL_LIMIT = 30            # bad-key requests per IP per 10 minutes
 NODE_ONLINE = int(ENV("FATLLM_NODE_ONLINE", "") or 45)  # online if heard from in the last N seconds
 POLL_WAIT = int(ENV("FATLLM_POLL_WAIT", "") or 25)      # how long one long-poll is held open
+HEARTBEAT = 5              # a held poll sends one byte this often: a dead link is noticed in seconds
+CONNECT_TIMEOUT = 12
+MOVE_PATIENCE = int(ENV("FATLLM_MOVE_PATIENCE", "") or 180)     # see node_main: a hub that did not move after all
 JOIN_TTL = 2 * 3600
 SHELL = shutil.which("bash") or "/bin/sh"
 SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
@@ -149,6 +163,49 @@ def clamp(value, low, high, default):
     except (TypeError, ValueError):
         return default
     return max(low, min(high, value))
+
+
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def proc_birth(pid):
+    """Start time of a process (so a reused pid is never taken for ours), or None when it is gone."""
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as f:
+            rest = f.read().rsplit(b")", 1)[1].split()
+        return None if rest[0] in (b"Z", b"X") else int(rest[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def write_atomic(path, data, mode=0o600, sync=True):
+    """Replace a small file so that a crash or a full disk never leaves half of it."""
+    tmp = "%s.tmp-%d-%d" % (path, os.getpid(), threading.get_ident() % 100000)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+            if sync:
+                f.flush()
+                os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        quiet_unlink(tmp)
+        raise
+
+
+def quiet_unlink(*paths):
+    for p in paths:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
 
 
 def truthy(value):
@@ -198,33 +255,47 @@ def audit(entry):
         pass
 
 
+def lines_backwards(path, block=262144):
+    """The lines of a file, last one first, without reading the whole file."""
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return
+    with f:
+        f.seek(0, os.SEEK_END)
+        pos, rest = f.tell(), b""
+        while pos > 0:
+            step = min(block, pos)
+            pos -= step
+            f.seek(pos)
+            parts = (f.read(step) + rest).split(b"\n")
+            rest = parts[0]
+            for line in reversed(parts[1:]):
+                yield line.decode("utf-8", "replace")
+        yield rest.decode("utf-8", "replace")
+
+
 def read_audit(n=300, on=None):
-    lines = []
-    for path in (AUDIT_LOG + ".1", AUDIT_LOG):
-        try:
-            with open(path, encoding="utf-8", errors="replace") as f:
-                lines.extend(f.read().splitlines())
-        except OSError:
-            pass
     out = []
-    for line in reversed(lines):
-        if not line.strip():
-            continue
-        if line.startswith("{"):
-            try:
-                e = json.loads(line)
-            except ValueError:
+    for path in (AUDIT_LOG, AUDIT_LOG + ".1"):
+        for line in lines_backwards(path):
+            if not line.strip():
                 continue
-        else:  # a version 1 line: "time ip action detail"
-            p = line.split(" ", 3)
-            if len(p) < 3:
+            if line.startswith("{"):
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+            else:  # a version 1 line: "time ip action detail"
+                p = line.split(" ", 3)
+                if len(p) < 3:
+                    continue
+                e = {"t": p[0], "ip": p[1], "a": p[2], "detail": p[3] if len(p) > 3 else ""}
+            if on and (e.get("on") or NAME) != on:
                 continue
-            e = {"t": p[0], "ip": p[1], "a": p[2], "detail": p[3] if len(p) > 3 else ""}
-        if on and e.get("on", NAME) != on:
-            continue
-        out.append(e)
-        if len(out) >= n:
-            break
+            out.append(e)
+            if len(out) >= n:
+                return out
     return out
 
 
@@ -287,8 +358,20 @@ def stats():
     return s
 
 
-def read_log(path, offset=0, cap=MAX_OUTPUT):
-    """Text of a job log from offset, keeping head and tail when it is too long."""
+def utf8_unfinished(data):
+    """How many bytes at the end of data belong to a character that is not complete yet (0-3)."""
+    for back in range(1, min(3, len(data)) + 1):
+        b = data[-back]
+        if b & 0xC0 == 0x80:
+            continue
+        need = 2 if b >> 5 == 6 else 3 if b >> 4 == 14 else 4 if b >> 3 == 30 else 1
+        return back if need > back else 0
+    return 0
+
+
+def read_log(path, offset=0, cap=MAX_OUTPUT, final=True):
+    """(text, next offset, cut) of a job log from offset, keeping head and tail when it is too long.
+    While the command runs (final=False) half a character at the end waits for the next read."""
     try:
         size = os.path.getsize(path)
     except OSError:
@@ -297,16 +380,31 @@ def read_log(path, offset=0, cap=MAX_OUTPUT):
     with open(path, "rb") as f:
         f.seek(offset)
         if size - offset <= cap:
-            return f.read().decode("utf-8", "replace"), size, False
+            data = f.read(size - offset)
+            hold = 0 if final else utf8_unfinished(data)
+            if hold:
+                data = data[:-hold]
+            return data.decode("utf-8", "replace"), offset + len(data), False
         head_n = cap // 5
         tail_n = cap - head_n
         head = f.read(head_n)
         f.seek(size - tail_n)
-        tail = f.read()
-    skipped = size - offset - head_n - tail_n
+        tail = f.read(tail_n)
+    hold = 0 if final else utf8_unfinished(tail)
+    end = size - hold
+    if hold:
+        tail = tail[:-hold]
+    cut = utf8_unfinished(head)
+    if cut:
+        head = head[:-cut]
+    skip = 0
+    while skip < 3 and skip < len(tail) and tail[skip] & 0xC0 == 0x80:
+        skip += 1
+    tail = tail[skip:]
+    skipped = end - offset - len(head) - len(tail)
     return (head.decode("utf-8", "replace")
             + "\n... [%d bytes skipped; full output on the server: %s] ...\n" % (skipped, path)
-            + tail.decode("utf-8", "replace")), size, True
+            + tail.decode("utf-8", "replace")), end, True
 
 
 def persist_conf(key, value, path=None):
@@ -326,11 +424,7 @@ def persist_conf(key, value, path=None):
             out.append(line)
     if not found:
         out.append("%s=%s" % (key, value))
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        f.write("\n".join(out) + "\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    write_atomic(path, "\n".join(out) + "\n")
     return True
 
 
@@ -354,10 +448,7 @@ def cli_token(create=False):
         tok = ""
     if len(tok) < 32 and create:
         tok = new_token("cli_")
-        fd = os.open(CLI_TOKEN_FILE + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(tok + "\n")
-        os.replace(CLI_TOKEN_FILE + ".tmp", CLI_TOKEN_FILE)
+        write_atomic(CLI_TOKEN_FILE, tok + "\n")
     if len(tok) >= 32:
         _CLI.append(tok)
         return tok
@@ -395,7 +486,8 @@ def cert_pin(path):
 
 class Store(object):
     """keys.json on the hub: agent keys, nodes and pending joins. Shared with `agent.py admin`
-    through a file lock; the agent re-reads it whenever it changes on disk."""
+    through a file lock; the agent re-reads it whenever it changes on disk. keys.json.bak always
+    holds the same data: if one file is lost or damaged the other one takes over."""
 
     def __init__(self, path):
         self.path = path
@@ -412,31 +504,46 @@ class Store(object):
             d["keys"].append({"name": "main", "token": new_token("fat_"), "created": now(), "expires": 0})
         return d
 
-    def _read(self):
+    def _load(self, path):
+        """The data of one file, None when it does not exist, False when it is damaged."""
         try:
-            with open(self.path) as f:
+            with open(path) as f:
                 d = json.load(f)
         except FileNotFoundError:
             return None
         except (OSError, ValueError):
+            return False
+        if not isinstance(d, dict):
+            return False
+        for k in ("keys", "nodes", "joins"):
+            if not isinstance(d.setdefault(k, []), list):
+                return False
+        return d if all(isinstance(x, dict) and x.get("name") for k in ("keys", "nodes", "joins")
+                        for x in d[k]) else False
+
+    def _read(self):
+        d = self._load(self.path)
+        if d:
+            return d
+        if d is False:
             try:
                 os.replace(self.path, "%s.broken-%d" % (self.path, now()))
             except OSError:
                 pass
-            return None
-        if not isinstance(d, dict):
-            return None
-        for k in ("keys", "nodes", "joins"):
-            d.setdefault(k, [])
-        return d
+        spare = self._load(self.path + ".bak")
+        if spare:
+            print("keys.json was %s; restored from keys.json.bak" % ("missing" if d is None else "damaged"),
+                  file=sys.stderr, flush=True)
+            return spare
+        return None
 
     def _write(self, d):
-        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        tmp = "%s.tmp-%d" % (self.path, os.getpid())
-        with open(tmp, "w") as f:
-            json.dump(d, f, indent=1)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self.path)
+        text = json.dumps(d, indent=1)
+        write_atomic(self.path, text)
+        try:
+            write_atomic(self.path + ".bak", text)   # the same data, never an older key
+        except OSError:
+            pass
 
     def _stamp(self):
         try:
@@ -450,8 +557,8 @@ class Store(object):
             if self._data is not None and stamp is not None and stamp == self._mtime:
                 return self._data
             d = self._read() if stamp is not None else None
-            if d is None or not d["keys"]:
-                self.modify(lambda dd: None)   # creates the file with a key
+            if d is None or not d["keys"] or self._stamp() != stamp:
+                self.modify(lambda dd: None)   # creates the file with a key, or writes the restored one
             else:
                 self._data, self._mtime = d, stamp
             return self._data
@@ -513,17 +620,37 @@ STORE = Store(KEYS_FILE)
 
 # ============================================================================= jobs
 
+# The command is read from a file, not from the command line: Linux limits one argument to 128 KB,
+# `ps` would show it, and `pkill -f NAME` inside a command would find (and stop) the command itself.
+# The outer sh writes the exit code to a file, so it is known even if the agent restarts meanwhile.
+JOB_INNER = 'set -- "$(cat <&9)"; exec 9<&-; eval "shift;$1"'
+JOB_OUTER = ('trap : TERM INT HUP; "$1" -c "$2" bash 9<"$3"; c=$?; '
+             'echo $c >"$4.tmp" && mv -f "$4.tmp" "$4"; exit $c')
+
+
+def job_file(jid, ext):
+    return os.path.join(JOBS_DIR, "%s.%s" % (jid, ext))
+
+
 class Job(object):
+    """One command. On disk: ID.log (output), ID.json (what it is), ID.exit (its exit code); from
+    these an agent that restarted picks its running and finished commands up again."""
+
     def __init__(self, cmd, cwd, jid, who):
         self.id = jid or secrets.token_hex(4)
         self.cmd = cmd
         self.cwd = cwd
         self.who = who
-        self.log_path = os.path.join(JOBS_DIR, self.id + ".log")
+        self.log_path = job_file(self.id, "log")
         self.started = time.time()
         self.ended = None
         self.exit_code = None
         self.killed = False
+        self.note = ""
+        self.lost = False       # it ended while no agent was watching and left no exit code
+        self.deadline = 0
+        self.pid = None
+        self.birth = None
         self.done = threading.Event()
         self.proc = None
 
@@ -532,86 +659,259 @@ class Job(object):
         env.update({"PATH": SAFE_PATH, "HOME": "/root" if os.geteuid() == 0 else env.get("HOME", "/"),
                     "TERM": "dumb", "DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "a",
                     "PAGER": "cat", "GIT_PAGER": "cat", "SYSTEMD_PAGER": "", "SYSTEMD_COLORS": "0",
-                    "LANG": env.get("LANG") or "C.UTF-8"})
-        stdin, stdin_file = subprocess.DEVNULL, None
-        if stdin_data is not None:
-            spath = os.path.join(JOBS_DIR, self.id + ".in")
-            with open(spath, "wb") as f:
-                f.write(stdin_data if isinstance(stdin_data, bytes) else str(stdin_data).encode("utf-8"))
-            stdin_file = open(spath, "rb")
-            os.unlink(spath)
-            stdin = stdin_file
-        log = open(self.log_path, "wb")
+                    "LANG": env.get("LANG") or "C.UTF-8", "SHELL": SHELL})
+        if os.geteuid() == 0:
+            env.update({"USER": "root", "LOGNAME": "root"})
+        stdin, opened = subprocess.DEVNULL, []
+        script = job_file(self.id, "sh")
         try:
-            self.proc = subprocess.Popen([SHELL, "-c", self.cmd], cwd=self.cwd, stdin=stdin, stdout=log,
+            write_atomic(script, self.cmd.encode("utf-8", "surrogateescape").replace(b"\0", b""),
+                         sync=False)
+            if stdin_data is not None:
+                spath = job_file(self.id, "in")
+                write_atomic(spath, stdin_data if isinstance(stdin_data, bytes) else str(stdin_data), sync=False)
+                stdin = open(spath, "rb")
+                opened.append(stdin)
+                os.unlink(spath)
+            log = open(self.log_path, "wb")
+            opened.append(log)
+            self.proc = subprocess.Popen(["/bin/sh", "-c", JOB_OUTER, "fatllm-job", SHELL, JOB_INNER, script,
+                                          job_file(self.id, "exit")], cwd=self.cwd, stdin=stdin, stdout=log,
                                          stderr=subprocess.STDOUT, env=env, start_new_session=True,
                                          close_fds=True)
+        except BaseException:       # nothing ran: leave no trace, so the same id can be tried again
+            self.forget()
+            raise
         finally:
-            log.close()
-            if stdin_file:
-                stdin_file.close()
-        threading.Thread(target=self._wait, daemon=True).start()
+            for f in opened:
+                f.close()
+        self.pid = self.proc.pid
+        self.birth = proc_birth(self.pid)
         if timeout and timeout > 0:
-            t = threading.Timer(timeout, self.kill)
+            self.deadline = self.started + timeout
+        self.save()
+        self.watch(self._wait)
+
+    def watch(self, waiter):
+        threading.Thread(target=waiter, daemon=True).start()
+        if self.deadline:
+            t = threading.Timer(max(0.1, self.deadline - time.time()), self.kill)
             t.daemon = True
             t.start()
+
+    def save(self):
+        try:
+            write_atomic(job_file(self.id, "json"), json.dumps({
+                "id": self.id, "cmd": self.cmd[:4000], "cwd": self.cwd, "who": self.who, "started": self.started,
+                "pid": self.pid, "birth": self.birth, "boot": boot_id(), "deadline": self.deadline,
+                "killed": self.killed, "note": self.note}), sync=False)
+        except (OSError, ValueError):
+            pass
+
+    @classmethod
+    def adopt(cls, jid):
+        """A job an earlier run of the agent started: still running, finished, or lost."""
+        with open(job_file(jid, "json"), encoding="utf-8") as f:
+            m = json.load(f)
+        job = cls(str(m.get("cmd") or ""), m.get("cwd") or "/", jid, m.get("who") or "")
+        job.started = float(m.get("started") or 0)
+        job.killed, job.note = bool(m.get("killed")), str(m.get("note") or "")
+        job.pid, job.birth, job.deadline = m.get("pid"), m.get("birth"), m.get("deadline") or 0
+        if job.read_exit():
+            job.done.set()
+        elif m.get("boot") == boot_id() and job.alive():
+            job.watch(job._follow)
+        elif job.killed:
+            job.exit_code, job.ended = 137, time.time()
+            job.done.set()
+        else:
+            job.lose()
+        return job
+
+    def alive(self):
+        return bool(self.pid and self.birth is not None and proc_birth(self.pid) == self.birth)
+
+    def read_exit(self):
+        path = job_file(self.id, "exit")
+        try:
+            with open(path) as f:
+                self.exit_code = int(f.read().strip())
+            self.ended = os.path.getmtime(path)
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def lose(self):
+        self.lost = True
+        self.note = "the server restarted while this ran (or it was stopped from outside); no exit code"
+        try:
+            self.ended = os.path.getmtime(self.log_path)
+        except OSError:
+            self.ended = time.time()
+        self.done.set()
+
+    def _follow(self):
+        """Wait for a process that is not our child."""
+        while self.alive():
+            time.sleep(0.5)
+        if self.read_exit():
+            self._finished()
+        elif self.killed:
+            self.exit_code, self.ended = 137, time.time()
+            self._finished()
+        else:
+            self.lose()
 
     def _wait(self):
         code = self.proc.wait()
         self.exit_code = 128 - code if code < 0 else code
         self.ended = time.time()
-        self.done.set()
-        audit({"a": "done", "on": NAME, "job": self.id, "exit": self.exit_code,
-               "secs": round(self.ended - self.started, 1)})
+        self._finished()
 
-    def kill(self):
-        if self.done.is_set() or not self.proc:
+    def _finished(self):
+        quiet_unlink(job_file(self.id, "sh"))
+        self.done.set()
+        secs = round(self.ended - self.started, 1)
+        audit({"a": "done", "on": NAME, "job": self.id, "exit": self.exit_code, "secs": secs})
+        report_done(self.id, self.exit_code, secs)
+
+    def signal(self, sig):
+        try:
+            os.killpg(self.pid, sig)
+            return True
+        except OSError:
+            return False
+
+    def kill(self, note=""):
+        """Stop the command and everything it started: politely first, then for good."""
+        if self.done.is_set() or not self.pid or not self.alive():
             return False
         self.killed = True
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.killpg(self.proc.pid, sig)
-            except OSError:
-                pass
-            if self.done.wait(3):
-                break
+        self.note = note or self.note
+        self.save()
+        self.signal(signal.SIGTERM)
+        end = time.time() + 3
+        while time.time() < end and self.signal(0):
+            time.sleep(0.05)
+        if self.signal(0):
+            self.signal(signal.SIGKILL)      # what ignored the first signal
+        self.done.wait(3)
         return True
 
+    def forget(self):
+        quiet_unlink(*[job_file(self.id, x) for x in ("log", "json", "exit", "sh", "in")])
+
     def result(self, offset=0):
-        output, size, truncated = read_log(self.log_path, offset)
-        return {"job": self.id, "done": self.done.is_set(), "exit_code": self.exit_code,
-                "killed": self.killed, "seconds": round((self.ended or time.time()) - self.started, 1),
-                "output": output, "output_bytes": size, "next_offset": size, "truncated": truncated,
-                "command": self.cmd if len(self.cmd) <= 300 else self.cmd[:300] + "...", "server": NAME}
+        finished = self.done.is_set()    # before reading the log: a finished job's log is complete
+        output, following, truncated = read_log(self.log_path, offset, final=finished)
+        r = {"job": self.id, "done": None if self.lost else finished, "exit_code": self.exit_code,
+             "killed": self.killed, "seconds": round((self.ended or time.time()) - self.started, 1),
+             "output": output, "output_bytes": following, "next_offset": following, "truncated": truncated,
+             "command": self.cmd if len(self.cmd) <= 300 else self.cmd[:300] + "...", "server": NAME}
+        if self.note:
+            r["note"] = self.note
+        return r
+
+
+DONE_NEWS = deque(maxlen=500)     # on a node: finished commands the hub has not been told about yet
+DONE_EVENT = threading.Event()
+
+
+def report_done(jid, code, secs):
+    if ROLE == "node":
+        DONE_NEWS.append({"job": jid, "exit": code, "secs": secs})
+        DONE_EVENT.set()
+
+
+def adopt_jobs():
+    """At start: take over the commands of the agent that ran before (update, crash, reboot)."""
+    try:
+        names = [n[:-5] for n in os.listdir(JOBS_DIR) if n.endswith(".json")]
+    except OSError:
+        return
+    for jid in names:
+        if JOB_ID.match(jid) and jid not in JOBS:
+            try:
+                JOBS[jid] = Job.adopt(jid)
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
 
 
 def prune_jobs():
     cutoff = time.time() - KEEP_DONE_JOBS
     with LOCK:
         for jid in [j.id for j in JOBS.values() if j.done.is_set() and (j.ended or 0) < cutoff]:
-            job = JOBS.pop(jid)
-            try:
-                os.unlink(job.log_path)
-            except OSError:
-                pass
+            JOBS.pop(jid).forget()
         known = set(JOBS)
+    sweep(JOBS_DIR, 86400, lambda name: name.split(".")[0] not in known)
+
+
+def sweep(folder, older_than, test=lambda name: True):
     try:
-        for name in os.listdir(JOBS_DIR):
-            path = os.path.join(JOBS_DIR, name)
-            if name.split(".")[0] not in known and os.path.getmtime(path) < time.time() - 86400:
-                os.unlink(path)
+        names = os.listdir(folder)
     except OSError:
-        pass
+        return
+    for name in names:
+        path = os.path.join(folder, name)
+        try:
+            if test(name) and os.path.getmtime(path) < time.time() - older_than:
+                os.unlink(path)
+        except OSError:
+            pass
+
+
+def sweep_parts():
+    """Uploads that never finished (the connection died): remove their half files."""
+    try:
+        names = os.listdir(PARTS_DIR)
+    except OSError:
+        return
+    for name in names:
+        note = os.path.join(PARTS_DIR, name)
+        try:
+            if os.path.getmtime(note) > time.time() - PART_TTL:
+                continue
+            with open(note, encoding="utf-8", errors="surrogateescape") as f:
+                part = f.read()
+            if os.path.basename(part).startswith(".fatllm-") and part.endswith(".part"):
+                quiet_unlink(part)
+            os.unlink(note)
+        except OSError:
+            pass
+
+
+def housekeeping():
+    """Every few seconds: stop commands whose output would fill the disk. Hourly: remove leftovers."""
+    last = 0
+    while True:
+        try:
+            if time.time() - last > 3600:
+                last = time.time()
+                prune_jobs()
+                sweep(SPOOL_DIR, 86400)
+                sweep_parts()
+            with LOCK:
+                running = [j for j in JOBS.values() if not j.done.is_set()]
+            for j in running:
+                try:
+                    size = os.path.getsize(j.log_path)
+                except OSError:
+                    continue
+                if size > MAX_LOG:
+                    j.kill("stopped: it printed more than %d MB" % (MAX_LOG >> 20))
+        except Exception as e:
+            print("housekeeping: %s: %s" % (type(e).__name__, e), flush=True)
+        time.sleep(5)
 
 
 def orphan_result(jid, offset=0):
-    """A job from before the agent restarted: only its log is left."""
-    path = os.path.join(JOBS_DIR, jid + ".log")
+    """A job of an older agent version that restarted: only its log is left."""
+    path = job_file(jid, "log")
     if not os.path.exists(path):
         return None
-    output, size, truncated = read_log(path, offset)
+    output, following, truncated = read_log(path, offset)
     return {"job": jid, "done": None, "exit_code": None, "killed": False, "seconds": None,
-            "output": output, "output_bytes": size, "next_offset": size, "truncated": truncated,
+            "output": output, "output_bytes": following, "next_offset": following, "truncated": truncated,
             "command": "", "server": NAME,
             "note": "the agent restarted since this job started; its exit status is unknown"}
 
@@ -623,7 +923,8 @@ def format_result(r, next_hint):
     server = r.get("server")
     where = "%s · " % server if server and not (ROLE == "hub" and server == NAME) else ""
     if r.get("done"):
-        tail = "[%sexit %s%s · %ss]" % (where, r["exit_code"], " (killed)" if r.get("killed") else "", r["seconds"])
+        tail = "[%sexit %s%s%s · %ss]" % (where, r["exit_code"], " (killed)" if r.get("killed") else "",
+                                          " (%s)" % r["note"] if r.get("note") else "", r["seconds"])
     elif r.get("done") is None:
         tail = "[%sstatus unknown: %s]" % (where, r.get("note", ""))
     else:
@@ -642,6 +943,35 @@ def check_path(path):
     return path
 
 
+# What a read-only key never gets to see: with these it could make itself a full key.
+RO_HIDDEN = re.compile(
+    r"^/proc/([^/]+/(task/[^/]+/)?(environ|mem|root|cwd|fd|map_files|auxv)|kcore)(/|$)"
+    r"|^/dev(/|$)"
+    r"|^/etc/g?shadow-?$"
+    r"|^/etc/ssh/ssh_host_[^/]*_key$"
+    r"|/\.ssh/(?!(authorized_keys|known_hosts|config|[^/]*\.pub)$)[^/]+"
+    r"|^/(etc|root)/fatllm[^/]*|/\.fatllm[^/]*")
+
+
+def ro_hidden(path):
+    path = re.sub(r"^/+", "/", os.path.normpath(path))
+    own = {os.path.dirname(os.path.abspath(p)) for p in (CONF_PATH, KEYS_FILE)} | {os.path.abspath(STATE_DIR)}
+    if any(path == d or path.startswith(d + "/") for d in own):
+        return True
+    return bool(RO_HIDDEN.search(path))
+
+
+def ro_check_path(path, real=True):
+    if ro_hidden(path) or (real and ro_hidden(os.path.realpath(path))):
+        raise OpError(403, "a read-only key cannot look at this (it can hold keys)")
+
+
+def disk_error(what, path, e):
+    code = {errno.ENOENT: 404, errno.EACCES: 403, errno.EPERM: 403, errno.EROFS: 403, errno.ENOSPC: 507,
+            errno.EDQUOT: 507}.get(e.errno, 400)
+    return OpError(code, "cannot %s %s: %s" % (what, path, e.strerror or e))
+
+
 def parse_mode(value):
     if value in (None, ""):
         return None
@@ -658,16 +988,16 @@ def list_dir_json(path, limit=3000):
     try:
         names = os.listdir(path)
     except OSError as e:
-        raise OpError(403 if e.errno == errno.EACCES else 404, "cannot list %s: %s" % (path, e.strerror))
+        raise disk_error("list", path, e)
     entries = []
     for name in names[:limit]:
         full = os.path.join(path, name)
         try:
             st = os.lstat(full)
+            link = os.readlink(full) if stat.S_ISLNK(st.st_mode) else None
         except OSError:
             continue
-        islink = os.path.islink(full)
-        entries.append({"name": name, "dir": os.path.isdir(full), "link": os.readlink(full) if islink else None,
+        entries.append({"name": name, "dir": os.path.isdir(full), "link": link,
                         "size": st.st_size, "mode": oct(st.st_mode & 0o7777)[2:].rjust(4, "0"),
                         "mtime": int(st.st_mtime)})
     entries.sort(key=lambda e: (not e["dir"], e["name"].lower()))
@@ -713,9 +1043,11 @@ def write_file(path, chunks, mode=None, append=False):
         if mode is not None:
             os.chmod(path, mode)
         return path, total
+    if os.path.isdir(path):
+        raise OpError(400, "cannot write %s: it is a directory" % path)
     tmp = os.path.join(parent, ".fatllm-%s.tmp" % secrets.token_hex(4))
     try:
-        with open(tmp, "wb") as f:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
             for chunk in chunks:
                 f.write(chunk)
                 total += len(chunk)
@@ -726,9 +1058,13 @@ def write_file(path, chunks, mode=None, append=False):
     return path, total
 
 
-def part_path(path):
+def part_path(path, upload=""):
+    """Where a big upload collects next to its target. Each upload has its own file, so two at once
+    never mix (upload: a hex id from the hub; a 2.0 hub sends none)."""
     base = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(path))[:80]
-    return os.path.join(os.path.dirname(path) or "/", ".fatllm-%s.part" % base)
+    if upload and not re.match(r"^[0-9a-f]{8,32}$", upload):
+        raise OpError(400, "bad upload id")
+    return os.path.join(os.path.dirname(path) or "/", ".fatllm-%s%s.part" % (base, "-" + upload if upload else ""))
 
 
 # ============================================================================= ops (local)
@@ -740,31 +1076,39 @@ def op_run(a, ctx):
     cwd = os.path.expanduser(a.get("cwd") or "~")
     if not os.path.isdir(cwd):
         raise OpError(400, "cwd does not exist: %s" % cwd)
-    job = None
     jid = a.get("id") or None
     if jid is not None:
         jid = str(jid).lower()
         if not JOB_ID.match(jid):
             raise OpError(400, "id must be 8-32 lowercase hex characters")
-        with LOCK:
-            job = JOBS.get(jid)
-        if job is None and os.path.exists(os.path.join(JOBS_DIR, jid + ".log")):
-            return orphan_result(jid)          # a retry after the agent restarted
-    if job is None:
-        prune_jobs()
-        with LOCK:
+    new = None
+    with LOCK:      # look up and register in one step: two requests with one id start one command
+        job = JOBS.get(jid) if jid else None
+        if job is None and not (jid and os.path.exists(job_file(jid, "log"))):
             if sum(1 for j in JOBS.values() if not j.done.is_set()) >= MAX_RUNNING:
                 raise OpError(429, "too many commands running (%d); wait or kill some" % MAX_RUNNING)
-            job = Job(cmd, cwd, jid, ctx.get("who", ""))
-            JOBS[job.id] = job
-        audit({"a": "run", "on": NAME, "job": job.id, "ip": ctx.get("ip"), "key": ctx.get("who"),
+            job = new = Job(cmd, cwd, jid, ctx.get("who", ""))
+            new.ready = threading.Event()
+            JOBS[new.id] = new
+    if job is None:
+        return orphan_result(jid)          # a retry of a job from an older agent version
+    if new:
+        audit({"a": "run", "on": NAME, "job": new.id, "ip": ctx.get("ip"), "key": ctx.get("who"),
                "cwd": cwd, "cmd": cmd})
         try:
-            job.start(a.get("stdin"), clamp(a.get("timeout", 0), 0, 7 * 86400, 0))
+            new.start(a.get("stdin"), clamp(a.get("timeout", 0), 0, 7 * 86400, 0))
         except Exception as e:
             with LOCK:
-                JOBS.pop(job.id, None)
-            raise OpError(500, "could not start the command: %s" % e)
+                JOBS.pop(new.id, None)
+            new.failed = "could not start the command: %s" % e
+            audit({"a": "done", "on": NAME, "job": new.id, "exit": 126, "secs": 0})
+            raise OpError(500, new.failed)
+        finally:
+            new.ready.set()
+    elif getattr(job, "ready", None):
+        job.ready.wait(30)                 # the other request is just starting it
+        if getattr(job, "failed", ""):
+            raise OpError(500, job.failed)
     job.done.wait(clamp(a.get("wait", DEFAULT_WAIT), 0, MAX_WAIT, DEFAULT_WAIT))
     return job.result(0)
 
@@ -799,13 +1143,15 @@ def op_jobs(a, ctx):
 
 def op_stat(a, ctx):
     path = check_path(a.get("path"))
-    if os.path.isdir(path):
-        return {"type": "dir", "path": path}
     try:
         st = os.stat(path)
     except OSError as e:
-        raise OpError(404 if e.errno == errno.ENOENT else 403, "cannot read %s: %s" % (path, e.strerror))
-    return {"type": "file", "path": path, "size": st.st_size}
+        raise disk_error("read", path, e)
+    if stat.S_ISDIR(st.st_mode):
+        return {"type": "dir", "path": path}
+    if not stat.S_ISREG(st.st_mode):
+        raise OpError(400, "%s is a device, pipe or socket, not a file; use a command for it" % path)
+    return {"type": "file", "path": path, "size": st.st_size, "mtime": st.st_mtime}
 
 
 def op_list(a, ctx):
@@ -817,16 +1163,21 @@ def op_read(a, ctx):
     offset = clamp(a.get("offset", 0), 0, 1 << 62, 0)
     length = clamp(a.get("length", CHUNK), 0, CHUNK, CHUNK)
     try:
-        with open(path, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
+        # O_NONBLOCK: opening a pipe nobody writes to must not hang
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise OpError(400, "%s is not a regular file" % path)
             f.seek(offset)
             data = f.read(length)
     except OSError as e:
-        raise OpError(404 if e.errno == errno.ENOENT else 403, "cannot read %s: %s" % (path, e.strerror))
+        raise disk_error("read", path, e)
     if truthy(a.get("log", "1")) and offset == 0:
         audit({"a": "read", "on": NAME, "path": path, "ip": ctx.get("ip"), "key": ctx.get("who")})
-    return {"path": path, "size": size, "offset": offset, "data": b64e(data),
-            "eof": offset + len(data) >= size}
+    # files in /proc and /sys say size 0 but have content: only the end of the data tells
+    end = offset + len(data)
+    return {"path": path, "size": max(st.st_size, end), "offset": offset, "data": b64e(data),
+            "eof": end >= st.st_size if st.st_size else len(data) < length}
 
 
 def op_write(a, ctx):
@@ -838,14 +1189,26 @@ def op_write(a, ctx):
         if truthy(a.get("part", "")):
             if os.path.islink(path):     # match op_commit/write_file, so the part lands where commit looks
                 path = os.path.realpath(path)
-            target = part_path(path)
+            upload = str(a.get("upload") or "")
+            target = part_path(path, upload)
             os.makedirs(os.path.dirname(target) or "/", exist_ok=True)
-            with open(target, "ab" if truthy(a.get("append", "")) else "wb") as f:
+            more = truthy(a.get("append", ""))
+            if not more:
+                quiet_unlink(target)
+                ensure_dirs(PARTS_DIR)
+                note = hashlib.sha256(target.encode("utf-8", "surrogateescape")).hexdigest()[:32]
+                with open(os.path.join(PARTS_DIR, note), "w", encoding="utf-8", errors="surrogateescape") as f:
+                    f.write(target)
+            fd = os.open(target, os.O_WRONLY | (os.O_APPEND if more else os.O_CREAT | os.O_TRUNC), 0o600)
+            with os.fdopen(fd, "ab" if more else "wb") as f:
+                offset = a.get("offset")
+                if offset is not None and f.tell() != clamp(offset, 0, 1 << 62, 0):
+                    raise OpError(409, "a piece of the upload is missing; send the file again")
                 f.write(data)
             return {"path": path, "part": True, "bytes": len(data)}
         path, n = write_file(path, [data], mode, truthy(a.get("append", "")))
     except OSError as e:
-        raise OpError(403, "cannot write %s: %s" % (path, e.strerror or e))
+        raise disk_error("write", path, e)
     audit({"a": "write", "on": NAME, "path": path, "bytes": n, "ip": ctx.get("ip"), "key": ctx.get("who")})
     return {"path": path, "bytes": n}
 
@@ -854,14 +1217,22 @@ def op_commit(a, ctx):
     path = check_path(a.get("path"))
     if os.path.islink(path):
         path = os.path.realpath(path)
-    tmp = part_path(path)
+    tmp = part_path(path, str(a.get("upload") or ""))
     if not os.path.exists(tmp):
         raise OpError(400, "nothing uploaded for %s" % path)
     n = os.path.getsize(tmp)
     try:
+        if os.path.isdir(path):
+            raise OpError(400, "cannot write %s: it is a directory" % path)
+        size = a.get("size")
+        if size is not None and n != clamp(size, 0, 1 << 62, -1):
+            raise OpError(409, "the upload is not complete (%d of %s bytes); send it again" % (n, size))
         finish_write(tmp, path, parse_mode(a.get("mode")))
     except OSError as e:
-        raise OpError(403, "cannot write %s: %s" % (path, e.strerror or e))
+        raise disk_error("write", path, e)
+    finally:
+        quiet_unlink(tmp, os.path.join(PARTS_DIR, hashlib.sha256(
+            tmp.encode("utf-8", "surrogateescape")).hexdigest()[:32]))
     audit({"a": "write", "on": NAME, "path": path, "bytes": n, "ip": ctx.get("ip"), "key": ctx.get("who")})
     return {"path": path, "bytes": n}
 
@@ -885,48 +1256,424 @@ def op_ping(a, ctx):
     return {"pong": True, "name": NAME, "version": VERSION}
 
 
+# ============================================================================= firewall and check-up
+
+FIREWALL_NOTES = os.path.join(STATE_DIR, "firewall.json")   # the holes we made, to close them again
+RAW_URL = (ENV("FATLLM_RAW", "") or "https://raw.githubusercontent.com/SaeedCrazy/FATLLM-FULL-ACCESS-TO-LLM-/HEAD")
+
+
+def tool(*cmd):
+    """Run a system command: (exit code, output). 127 when it is not there."""
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=30, env=dict(os.environ, LC_ALL="C", PATH=ENV("PATH", "") + ":" + SAFE_PATH))
+        return p.returncode, p.stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError) as e:
+        return 127, str(e)
+
+
+def nft_closed_chains():
+    """Chains of a hand-written nftables firewall that drop what they do not name:
+    [(family, table, chain, ports our rules already open there)]."""
+    rc, out = tool("nft", "-j", "list", "ruleset")
+    try:
+        items = json.loads(out)["nftables"] if rc == 0 else []
+    except (ValueError, KeyError, TypeError):
+        return []
+    chains, closed = {}, []
+    for it in items:
+        c, r = it.get("chain"), it.get("rule")
+        if c and c.get("hook") == "input" and c.get("type") == "filter":
+            chains[(c["family"], c["table"], c["name"])] = {"closed": c.get("policy") == "drop", "ports": set()}
+        elif r and (r.get("family"), r.get("table"), r.get("chain")) in chains:
+            c = chains[(r["family"], r["table"], r["chain"])]
+            expr = r.get("expr") or []
+            if len(expr) == 1 and isinstance(expr[0], dict) and ("drop" in expr[0] or "reject" in expr[0]):
+                c["closed"] = True
+            if r.get("comment") == "fatllm":
+                for e in expr:
+                    if isinstance(e, dict) and isinstance(e.get("match", {}).get("right"), int):
+                        c["ports"].add(e["match"]["right"])
+    for (family, table, chain), c in chains.items():
+        # tables that iptables, ufw or firewalld write are handled through those
+        if c["closed"] and chain != "INPUT" and table not in ("firewalld",) and not table.startswith("f2b"):
+            closed.append((family, table, chain, c["ports"]))
+    return closed
+
+
+def firewall(port, change=True):
+    """Is TCP `port` open in this server's own firewall? Opens it when it is not (one accept rule;
+    nothing else is touched). Returns [(tool, "open" | "opened" | "closed" | "failed: why")]."""
+    port, res = int(port), []
+
+    def note(how, state):
+        res.append((how, state))
+        if state == "opened":
+            holes = firewall_holes()
+            if [how, port] not in holes:
+                write_atomic(FIREWALL_NOTES, json.dumps(holes + [[how, port]]))
+
+    def last(text):
+        return "failed: %s" % ((text.strip().splitlines() or ["?"])[-1])[:120]
+
+    rc, out = tool("ufw", "status")
+    if rc == 0 and re.search(r"^Status: active", out, re.M):
+        if re.search(r"^%d(/tcp)?\s+ALLOW( IN)?\s+Anywhere" % port, out, re.M):
+            note("ufw", "open")
+        elif not change:
+            note("ufw", "closed")
+        else:
+            rc, out = tool("ufw", "allow", "%d/tcp" % port, "comment", "FATLLM")
+            if rc != 0:
+                rc, out = tool("ufw", "allow", "%d/tcp" % port)
+            note("ufw", "opened" if rc == 0 else last(out))
+        return res
+    if tool("firewall-cmd", "--state")[0] == 0:
+        p = "%d/tcp" % port
+        if tool("firewall-cmd", "-q", "--query-port=" + p)[0] == 0:
+            note("firewalld", "open")
+        elif not change:
+            note("firewalld", "closed")
+        else:
+            rc, out = tool("firewall-cmd", "--add-port=" + p)
+            tool("firewall-cmd", "--permanent", "--add-port=" + p)
+            note("firewalld", "opened" if rc == 0 else last(out))
+        return res
+    for ipt in ("iptables", "ip6tables"):
+        rc, out = tool(ipt, "-S", "INPUT")
+        if rc != 0 or not re.search(r"^-P INPUT (DROP|REJECT)|^-A INPUT -j (DROP|REJECT)", out, re.M):
+            continue
+        rule = ("INPUT", "-p", "tcp", "--dport", str(port), "-m", "comment", "--comment", "fatllm", "-j", "ACCEPT")
+        if tool(ipt, "-C", *rule)[0] == 0:
+            note(ipt, "open")
+        elif not change:
+            note(ipt, "closed")
+        else:
+            rc, out = tool(ipt, "-I", *rule)
+            note(ipt, "opened" if rc == 0 else last(out))
+    for family, table, chain, ports in nft_closed_chains():
+        if port in ports:
+            note("nftables", "open")
+        elif not change:
+            note("nftables", "closed")
+        else:
+            rc, out = tool("nft", "insert", "rule", family, table, chain, "tcp", "dport", str(port), "accept",
+                           "comment", '"fatllm"')
+            note("nftables", "opened" if rc == 0 else last(out))
+    return res
+
+
+def open_ports():
+    """The ports that must be open here (written by the installer)."""
+    return [int(p) for p in ENV("FATLLM_OPEN_PORTS", "").replace(",", " ").split() if p.isdigit()]
+
+
+def firewall_holes():
+    try:
+        with open(FIREWALL_NOTES) as f:
+            return [h for h in json.load(f) if isinstance(h, list) and len(h) == 2]
+    except (OSError, ValueError):
+        return []
+
+
+def firewall_close(ports):
+    """Take back the rules firewall() added for these ports (after the port changed or an uninstall)."""
+    keep = []
+    for how, port in firewall_holes():
+        if port not in ports:
+            keep.append([how, port])
+        elif how == "ufw":
+            tool("ufw", "delete", "allow", "%d/tcp" % port)
+        elif how == "firewalld":
+            tool("firewall-cmd", "--remove-port=%d/tcp" % port)
+            tool("firewall-cmd", "--permanent", "--remove-port=%d/tcp" % port)
+        elif how in ("iptables", "ip6tables"):
+            tool(how, "-D", "INPUT", "-p", "tcp", "--dport", str(port), "-m", "comment", "--comment", "fatllm",
+                 "-j", "ACCEPT")
+        elif how == "nftables":
+            rc, out = tool("nft", "-a", "list", "ruleset")
+            where = None
+            for line in out.splitlines():
+                m = re.match(r"\s*(table|chain) (?:(\S+) )?(\S+) \{", line)
+                if m and m.group(1) == "table":
+                    where = [m.group(2) or "ip", m.group(3), ""]
+                elif m and where:
+                    where[2] = m.group(3)
+                m = re.search(r'dport %d accept comment "fatllm" # handle (\d+)' % port, line)
+                if m and where:
+                    tool("nft", "delete", "rule", where[0], where[1], where[2], "handle", m.group(1))
+    write_atomic(FIREWALL_NOTES, json.dumps(keep))
+
+
+def peer_cert(addr, port, name, verify, timeout=8):
+    """TLS to addr:port -> (certificate in DER, days it is still valid or None). Raises on failure."""
+    ctx = ssl.create_default_context()
+    if not verify:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    sock = socket.create_connection((addr, port), timeout)
+    try:
+        with ctx.wrap_socket(sock, server_hostname=name) as tls:
+            info = tls.getpeercert() or {}
+            days = None
+            if info.get("notAfter"):
+                days = int((ssl.cert_time_to_seconds(info["notAfter"]) - time.time()) // 86400)
+            return tls.getpeercert(True), days
+    finally:
+        sock.close()
+
+
+def cert_days(path):
+    rc, out = tool("openssl", "x509", "-in", path, "-noout", "-enddate")
+    m = re.search(r"notAfter=(.+)", out)
+    try:
+        return int((ssl.cert_time_to_seconds(m.group(1).strip()) - time.time()) // 86400)
+    except (AttributeError, ValueError):
+        return None
+
+
+def fetch_text(url, timeout=6, limit=8192):
+    req = urllib.request.Request(url, headers={"User-Agent": "fatllm", "Range": "bytes=0-%d" % (limit - 1)})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(limit).decode("utf-8", "replace")
+
+
+def version_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v))[:3])
+
+
+def why(e):
+    return str(getattr(e, "reason", None) or e or type(e).__name__)
+
+
+def op_doctor(a, ctx):
+    """Check everything FATLLM needs on this server and repair what is safe to repair (its port in
+    the firewall). Returns {"checks": [{"state": good|warn|bad, "what", "detail"}]}."""
+    checks = []
+    fix = not ctx.get("ro")
+
+    def add(state, what, detail):
+        checks.append({"state": state, "what": what, "detail": detail})
+
+    def disk():
+        for label, path in (("disk", STATE_DIR), ("disk /", "/")):
+            try:
+                du = shutil.disk_usage(path)
+            except OSError as e:
+                add("bad", label, why(e))
+                continue
+            free = du.free >> 20
+            if free < 100:
+                add("bad", label, "only %d MB free: commands and updates will fail" % free)
+            elif free < 500 or du.free * 100 < du.total * 3:
+                add("warn", label, "%d MB free" % free)
+            elif label == "disk":
+                add("good", label, "%.1f GB free" % (free / 1024.0))
+        try:
+            probe = os.path.join(STATE_DIR, ".probe")
+            write_atomic(probe, "x")
+            quiet_unlink(probe)
+        except OSError as e:
+            add("bad", "disk", "cannot write in %s: %s" % (STATE_DIR, why(e)))
+
+    if ROLE == "node":
+        link = HubLink()
+        results = link.test()
+        works = [r for r in results if not r[1]]
+        for desc, err in results:
+            if err:
+                add("warn" if works else "bad", "way", "%s: %s" % (desc, err))
+            else:
+                add("good", "way", desc)
+        if not works:
+            add("bad", "hub", "no way to %s works from this network. Is the hub on (fatllm status there)? "
+                "Is its port open? A VPN on this server helps too: set FATLLM_PROXY in %s" % (HUB_URL, CONF_PATH))
+        if HUB_CA and not pem_certs(HUB_CA):
+            add("bad", "certificate", "%s is missing or damaged; join again from the hub" % HUB_CA)
+        if failed_update():
+            add("warn", "update", failed_update())
+        disk()
+        return {"checks": checks, "version": VERSION}
+
+    # ---- hub
+    host, port = "", PORT
+    if PUBLIC_URL:
+        pu = urlsplit(PUBLIC_URL)
+        host, port = pu.hostname or "", pu.port or 443
+    ports = sorted({port} | set(open_ports()))
+    seen = False
+    for p in ports:
+        for how, state in firewall(p, change=fix):
+            seen = True
+            add("good" if state in ("open", "opened") else "bad", "firewall",
+                "%s: port %d %s" % (how, p, "was closed; opened it" if state == "opened" else state))
+    if not seen:
+        add("good", "firewall", "nothing on this server blocks port %s" % ", ".join(str(p) for p in ports))
+    if host:
+        try:
+            der, _ = peer_cert(host, port, None if re.match(r"^[0-9.]+$", host) else host, False)
+            mine = pem_certs(TLS_CERT) if TLS_CERT else ()
+            if mine and der not in mine:
+                add("bad", "address", "another program answers at %s port %d" % (host, port))
+            else:
+                add("good", "address", "%s port %d answers" % (host, port))
+        except (OSError, ValueError) as e:
+            add("warn", "address", "%s port %d does not answer from here (%s). If it does not from outside "
+                "either: open TCP %d in your provider's firewall panel" % (host, port, why(e), port))
+        if re.match(r"^[0-9.]+$", host):
+            try:
+                ip = fetch_text("https://api.ipify.org", limit=64).strip()
+                if re.match(r"^[0-9.]+$", ip) and ip != host and ip not in tool("ip", "-4", "addr")[1] \
+                        and host not in tool("ip", "-4", "addr")[1]:
+                    add("warn", "address", "this server's address looks like %s now, the key says %s: "
+                        "run fatllm update" % (ip, host))
+            except (OSError, ValueError):
+                pass
+    if TLS_CERT:
+        days = cert_days(TLS_CERT)
+        if days is None:
+            add("bad", "certificate", "%s cannot be read: run fatllm update" % TLS_CERT)
+        elif days < 30:
+            add("warn", "certificate", "ends in %d days: run fatllm update" % days)
+        else:
+            add("good", "certificate", "valid for %d more days" % days)
+    if NAME_URL:
+        nu = urlsplit(NAME_URL)
+        name, nport = nu.hostname or "", nu.port or 443
+        try:
+            _, days = peer_cert("127.0.0.1", nport, name, True)
+            add("good" if days is None or days > 10 else "warn", "by name",
+                "%s works%s" % (name, "" if days is None else ", certificate for %d days" % days))
+        except (OSError, ValueError) as e:
+            add("bad", "by name", "%s: %s. Ports 80 and 443 must be open in your provider's firewall; "
+                "then: fatllm name on" % (name, why(e)))
+        if re.match(r"^[0-9.]+$", host):
+            try:
+                ips = {x[4][0] for x in socket.getaddrinfo(name, nport, socket.AF_INET, socket.SOCK_STREAM)}
+                if host not in ips:
+                    add("bad", "by name", "%s points to %s, not to %s" % (name, ", ".join(sorted(ips)), host))
+            except OSError as e:
+                add("warn", "by name", "%s is not found in DNS from here (%s)" % (name, why(e)))
+    elif MODE == "direct":
+        add("warn", "by name", "off: AI agents in the cloud cannot reach a bare IP. Turn on: fatllm name on")
+    keys = STORE.data()["keys"]
+    gone = [k["name"] for k in keys if k.get("expires") and k["expires"] < now()]
+    add("warn" if gone else "good", "keys", "%d key%s%s" % (
+        len(keys), "" if len(keys) == 1 else "s", ", expired: " + ", ".join(gone) if gone else ""))
+    disk()
+    if a.get("servers") is not None:        # the caller asked the running agent (it knows who is online)
+        nodes = a["servers"]
+    else:
+        nodes = servers()
+    for s in nodes:
+        if s.get("self"):
+            continue
+        what = "server %s" % s["name"]
+        if s.get("joining") and not s.get("online"):
+            add("warn", what, "waiting for its join line")
+        elif not s.get("online"):
+            add("bad", what, "offline. On that server run: fatllm doctor")
+        elif s.get("note"):
+            add("warn", what, s["note"])
+        elif s.get("version") != VERSION:
+            add("warn", what, "online with version %s: run fatllm update" % s.get("version"))
+        else:
+            add("good", what, "online, %s" % (s.get("via") or "connected"))
+    try:
+        m = re.search(r'^VERSION = "([0-9.]+)"', fetch_text(RAW_URL + "/server/agent.py"), re.M)
+        if m and version_tuple(m.group(1)) > version_tuple(VERSION):
+            add("warn", "version", "%s; %s is available: fatllm update" % (VERSION, m.group(1)))
+        else:
+            add("good", "version", VERSION)
+    except (OSError, ValueError):
+        add("good", "version", VERSION)
+    return {"checks": checks, "version": VERSION}
+
+
+UPDATE_WATCH = r'''
+sleep 1
+@@RESTART@@
+i=0
+while [ $i -lt @@TRIES@@ ]; do
+  sleep 1; i=$((i+1))
+  if grep -q '"connected": true' @@STATUS@@ 2>/dev/null && ! grep -q '"pid": @@PID@@[,}]' @@STATUS@@; then
+    rm -f @@FAILED@@; exit 0
+  fi
+done
+@@RESTORE@@
+echo @@VERSION@@ >@@FAILED@@
+@@RESTART@@
+'''
+
+
 def op_update(a, ctx):
-    """Replace this node's program with the hub's and restart (node only)."""
+    """Replace this node's program with the hub's and restart (node only). The old program is kept,
+    and comes back by itself when the new one does not reach the hub within three minutes."""
     files = a.get("files") or {}
     code = b64d(files.get("agent.py", ""))
     if not code:
         raise OpError(400, "no agent code")
     try:
         compile(code, "agent.py", "exec")
-    except SyntaxError as e:
+    except (SyntaxError, ValueError) as e:
         raise OpError(400, "the new agent does not compile: %s" % e)
     targets = {"agent.py": os.path.abspath(__file__), "ui.sh": UI_FILE,
                "fatllm": ENV("FATLLM_CLI_DEST", "/usr/local/bin/fatllm")}
+    fresh = targets["agent.py"] + ".new"
+    write_atomic(fresh, code, 0o755)
+    test = subprocess.run([sys.executable, "-c", "import runpy,sys; runpy.run_path(sys.argv[1], run_name='check')",
+                           fresh], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+    quiet_unlink(fresh)
+    if test.returncode != 0:
+        raise OpError(400, "the new agent does not start here: %s" % (
+            test.stderr.decode("utf-8", "replace").strip().splitlines() or ["?"])[-1])
+    m = re.search(br'^VERSION = "([0-9A-Za-z.+-]{1,20})"', code, re.M)
+    version = m.group(1).decode("ascii") if m else "?"
+    restore = []
     for name, dest in targets.items():
         if name not in files:
             continue
-        tmp = dest + ".new"
-        with open(tmp, "wb") as f:
-            f.write(b64d(files[name]))
-        os.chmod(tmp, 0o755 if name in ("agent.py", "fatllm") else 0o644)
-        os.replace(tmp, dest)
-    audit({"a": "update", "on": NAME, "key": ctx.get("who")})
-    detached("sleep 1; " + RESTART)
-    return {"updated": True, "from": VERSION}
+        if os.path.exists(dest):
+            shutil.copy2(dest, dest + ".old")
+            restore.append("mv -f %s %s" % (shlex.quote(dest + ".old"), shlex.quote(dest)))
+        write_atomic(dest, b64d(files[name]), 0o755 if name in ("agent.py", "fatllm") else 0o644)
+    audit({"a": "update", "on": NAME, "key": ctx.get("who"), "detail": "%s -> %s" % (VERSION, version)})
+    script = UPDATE_WATCH
+    for k, v in (("@@RESTART@@", RESTART), ("@@TRIES@@", ENV("FATLLM_UPDATE_TRIES", "") or "180"),
+                 ("@@STATUS@@", shlex.quote(os.path.join(STATE_DIR, "node.json"))), ("@@PID@@", str(os.getpid())),
+                 ("@@FAILED@@", shlex.quote(os.path.join(STATE_DIR, "update-failed"))), ("@@VERSION@@", version),
+                 ("@@RESTORE@@", "\n".join(restore) or ":")):
+        script = script.replace(k, v)
+    detached(script)
+    return {"updated": True, "from": VERSION, "to": version}
 
 
 def op_set_hub(a, ctx):
-    """The hub moved (new port, address or certificate): remember it and reconnect (node only)."""
+    """The hub moved (new port, address or certificate): remember it and reconnect (node only).
+    The address it had stays as a fallback."""
     url = str(a.get("url") or "").rstrip("/")
     if not re.match(r"^https?://[^/\s]+$", url):
         raise OpError(400, "bad hub address")
     ca = str(a.get("ca") or "")
-    if ca:
-        if "BEGIN CERTIFICATE" not in ca:
-            raise OpError(400, "bad certificate")
-        dest = os.path.join(os.path.dirname(CONF_PATH), "hub.pem")
-        with open(dest + ".tmp", "w") as f:
-            f.write(ca)
-        os.chmod(dest + ".tmp", 0o600)
-        os.replace(dest + ".tmp", dest)
-        persist_conf("FATLLM_HUB_CA", dest)
-    if not persist_conf("FATLLM_HUB", url):
+    if ca and "BEGIN CERTIFICATE" not in ca:
+        raise OpError(400, "bad certificate")
+    folder = os.path.dirname(CONF_PATH)
+    if not os.path.exists(CONF_PATH):
         raise OpError(500, "no settings file on this server")
+    if HUB_URL:
+        old_ca = ""
+        if HUB_CA and os.path.exists(HUB_CA):
+            old_ca = os.path.join(folder, "hub-prev.pem")
+            with open(HUB_CA, "rb") as f:
+                write_atomic(old_ca, f.read())
+        persist_conf("FATLLM_HUB_PREV", HUB_URL)
+        persist_conf("FATLLM_HUB_PREV_CA", old_ca)
+    dest = ""       # no certificate sent: the hub has a public one now
+    if ca:
+        dest = os.path.join(folder, "hub.pem")
+        write_atomic(dest, ca)
+    persist_conf("FATLLM_HUB_CA", dest)
+    persist_conf("FATLLM_HUB", url)
     audit({"a": "hub-moved", "on": NAME, "detail": url})
     detached("sleep 2; " + RESTART)
     return {"hub": url}
@@ -936,23 +1683,36 @@ def op_uninstall(a, ctx):
     audit({"a": "uninstall", "on": NAME, "key": ctx.get("who")})
     detached("sleep 2; systemctl disable --now fatllm; rm -f /etc/systemd/system/fatllm.service; "
              "systemctl daemon-reload; rm -rf /opt/fatllm /etc/fatllm /var/lib/fatllm /var/log/fatllm "
-             "/usr/local/bin/fatllm")
+             "/usr/local/bin/fatllm /usr/local/bin/fatllm.old")
     return {"removed": True}
 
 
 OPS = {"run": op_run, "job": op_job, "jobs": op_jobs, "stat": op_stat, "list": op_list, "read": op_read,
        "write": op_write, "commit": op_commit, "info": op_info, "stats": op_stats, "audit": op_audit,
-       "ping": op_ping, "update": op_update, "set_hub": op_set_hub, "uninstall": op_uninstall}
+       "ping": op_ping, "doctor": op_doctor, "update": op_update, "set_hub": op_set_hub, "uninstall": op_uninstall}
 NODE_ONLY_OPS = ("update", "set_hub", "uninstall")
+RO_OPS = ("job", "jobs", "stat", "list", "read", "info", "stats", "audit", "ping", "doctor")
+
+
+def ro_check(op, args, ctx, real=True):
+    """A read-only key looks but changes nothing, and does not see what would make it a full key."""
+    if not ctx.get("ro"):
+        return
+    if op not in RO_OPS or (op == "job" and truthy(args.get("kill", ""))):
+        raise OpError(403, "this key is read-only (it can look but not change anything)")
+    if op in ("stat", "list", "read") and isinstance(args.get("path"), str):
+        ro_check_path(os.path.expanduser(args["path"]), real)
 
 
 def local_op(op, args, ctx):
+    args, ctx = args or {}, ctx or {}
+    ro_check(op, args, ctx)
     fn = OPS.get(op)
     if fn is None:
         raise OpError(400, "unknown operation %s" % op)
     if op in NODE_ONLY_OPS and ROLE != "node":
         raise OpError(400, "%s is only for nodes" % op)
-    return fn(args or {}, ctx or {})
+    return fn(args, ctx)
 
 
 # ============================================================================= hub <-> node link
@@ -963,8 +1723,9 @@ class NodeLink(object):
         self.cond = threading.Condition()
         self.queue = deque()
         self.pending = {}
+        self.sent = {}          # handed to the node, not confirmed yet: sent again if a poll got lost
+        self.turn = 0           # the newest poll; an older one that is still held open gives up
         self.last_seen = 0
-        self.polling = 0
         self.info = {}
 
     def online(self):
@@ -972,11 +1733,51 @@ class NodeLink(object):
         # arrives), never because the hub itself is still holding an old poll open.
         return time.time() - self.last_seen < NODE_ONLINE
 
+    def arrived(self, got):
+        """A new poll with the list of requests the node received: requeue what it never got."""
+        with self.cond:
+            self.turn += 1
+            if got is not None:
+                got = set(got)
+                for rid, item in sorted(self.sent.items(), key=lambda kv: kv[1].get("n", 0), reverse=True):
+                    if rid not in got and rid in self.pending:
+                        self.queue.appendleft(item)
+                self.sent.clear()
+            self.cond.notify_all()
+            return self.turn
+
+    def take(self, turn, wait, acks):
+        """Work for the node, waiting up to `wait` seconds for some. [] when there is none yet."""
+        items = []
+        with self.cond:
+            deadline = time.time() + wait
+            while not self.queue and self.turn == turn:
+                left = deadline - time.time()
+                if left <= 0:
+                    break
+                self.cond.wait(left)
+            while self.turn == turn and self.queue and len(items) < 16:
+                item = self.queue.popleft()
+                if item["rid"] in self.pending:       # else nobody waits for it any more
+                    items.append(item)
+                    if acks:
+                        self.sent[item["rid"]] = item
+        return items
+
+    def put_back(self, items, acks):
+        with self.cond:
+            for it in reversed(items):
+                if self.sent.pop(it["rid"], None) or not acks:   # (else a newer poll already took it over)
+                    self.queue.appendleft(it)
+            self.cond.notify_all()
+
 
 LINKS = {}
 LINKS_LOCK = threading.Lock()
 REMOTE_DONE = deque(maxlen=2000)
 SEEN_RUNS = deque(maxlen=2000)
+SEEN_LOCK = threading.Lock()
+COUNTER = [0]
 OP_TIMEOUTS = {"run": 30, "job": 30, "read": 180, "write": 180, "commit": 60, "update": 60}
 
 
@@ -986,6 +1787,19 @@ def link_for(name):
         if lk is None:
             lk = LINKS[name] = NodeLink(name)
         return lk
+
+
+def first_time(seen, key):
+    with SEEN_LOCK:
+        if key in seen:
+            return False
+        seen.append(key)
+        return True
+
+
+def remote_done(server, jid, code, secs):
+    if first_time(REMOTE_DONE, (server, jid)):
+        audit({"a": "done", "on": server, "job": jid, "exit": code, "secs": secs})
 
 
 def remote_call(name, op, args, ctx):
@@ -1001,9 +1815,11 @@ def remote_call(name, op, args, ctx):
         timeout += clamp(args.get("wait", DEFAULT_WAIT if op == "run" else 30), 0, MAX_WAIT, DEFAULT_WAIT)
     rid = secrets.token_hex(8)
     item = {"rid": rid, "op": op, "args": args,
-            "ctx": {"ip": ctx.get("ip"), "who": "hub:%s" % ctx.get("who", "")}}
+            "ctx": {"ip": ctx.get("ip"), "who": "hub:%s" % ctx.get("who", ""), "ro": bool(ctx.get("ro"))}}
     ev, box = threading.Event(), {}
     with lk.cond:
+        COUNTER[0] += 1
+        item["n"] = COUNTER[0]      # keeps the order when something is sent again
         lk.pending[rid] = (ev, box)
         lk.queue.append(item)
         lk.cond.notify_all()
@@ -1014,6 +1830,7 @@ def remote_call(name, op, args, ctx):
     if not ev.is_set():
         with lk.cond:
             lk.pending.pop(rid, None)
+            lk.sent.pop(rid, None)
             try:
                 lk.queue.remove(item)
                 taken = False
@@ -1033,6 +1850,7 @@ def call(server, op, args, ctx):
     """Run an op on this hub or on one of its nodes; results say which server answered."""
     if not server or server == NAME:
         return local_op(op, args, ctx)
+    ro_check(op, args, ctx, real=False)     # the node checks again, with its own symlinks
     if op == "run":
         # The hub names the job, so a retry after a dropped connection finds the same one and the
         # activity log shows each command once.
@@ -1043,18 +1861,62 @@ def call(server, op, args, ctx):
         args["id"] = str(args.get("id") or secrets.token_hex(4)).lower()
         if not JOB_ID.match(args["id"]):
             raise OpError(400, "id must be 8-32 lowercase hex characters")
-        if (server, args["id"]) not in SEEN_RUNS:
-            SEEN_RUNS.append((server, args["id"]))
+        if first_time(SEEN_RUNS, (server, args["id"])):
             audit({"a": "run", "on": server, "job": args["id"], "ip": ctx.get("ip"), "key": ctx.get("who"),
                    "cwd": args.get("cwd") or "~", "cmd": cmd})
     data = remote_call(server, op, args, ctx)
     if isinstance(data, dict):
         data["server"] = server
-        if op in ("run", "job") and data.get("done") and (server, data.get("job")) not in REMOTE_DONE:
-            REMOTE_DONE.append((server, data.get("job")))
-            audit({"a": "done", "on": server, "job": data.get("job"), "exit": data.get("exit_code"),
-                   "secs": data.get("seconds")})
+        if op in ("run", "job") and data.get("done"):
+            remote_done(server, data.get("job"), data.get("exit_code"), data.get("seconds"))
     return data
+
+
+def update_files():
+    files = {}
+    for fname, p in (("agent.py", os.path.abspath(__file__)), ("ui.sh", UI_FILE), ("fatllm", CLI_FILE)):
+        try:
+            with open(p, "rb") as f:
+                files[fname] = b64e(f.read())
+        except OSError:
+            pass
+    return files
+
+
+def on_nodes(names, fn):
+    """fn(name) on several nodes at once -> {name: what it returned, or the error}."""
+    out = {}
+
+    def one(name):
+        try:
+            out[name] = fn(name)
+        except OpError as e:
+            out[name] = "error: %s" % e.message
+    threads = [threading.Thread(target=one, args=(n,), daemon=True) for n in names]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return out
+
+
+def mark_update(name, wanted):
+    """Remember that an offline node still needs this version; it gets it when it is back."""
+    def upd(d):
+        for n in d["nodes"]:
+            if n["name"] == name:
+                if wanted:
+                    n["update"] = True
+                else:
+                    n.pop("update", None)
+    STORE.modify(upd)
+
+
+def late_update(name):
+    try:
+        call(name, "update", {"files": update_files()}, {"ip": "", "who": "@hub"})
+    except OpError as e:
+        audit({"a": "update-failed", "on": name, "detail": e.message})
 
 
 def servers():
@@ -1066,7 +1928,9 @@ def servers():
         e = {"name": n["name"], "role": "node", "online": lk.online(), "last_seen": int(lk.last_seen) or None,
              "created": n.get("created"), "joining": n["name"] in joining and not lk.last_seen}
         e.update({k: v for k, v in (lk.info or {}).items() if k in (
-            "hostname", "os", "kernel", "arch", "cpus", "version", "mem_total", "uptime_s")})
+            "hostname", "os", "kernel", "arch", "cpus", "version", "mem_total", "uptime_s", "via", "note")})
+        if n.get("update"):
+            e["update_waiting"] = True
         out.append(e)
     for j in d["joins"]:
         if j.get("expires", 0) > now() and not any(s["name"] == j["name"] for s in out):
@@ -1099,8 +1963,11 @@ EASIEST: a small client with the key built in
   ~/srv - <<'EOF'                        run a multi-line script
   apt-get update -q
   EOF
+  ~/srv --all 'uptime'                   run on every online server at once
+  ~/srv --follow 'apt-get upgrade -y'    stay until it ends, output as it comes
   ~/srv servers | info | jobs | job ID | kill ID | get PATH [LOCAL] | put LOCAL REMOTE
-  srv retries by itself when the connection drops; a command is never started twice.
+  srv retries by itself when the connection drops; a command is never started twice. It exits with
+  the command's own code; 75 = still running (srv job ID), 2 = srv could not do it.
 
 RAW HTTP (always --data-binary, never -d, so newlines survive; -k: self-signed certificate)
   curl -sk '{base}/run?on=NAME&id=RANDOMHEX' --data-binary 'uptime'
@@ -1112,12 +1979,16 @@ RAW HTTP (always --data-binary, never -d, so newlines survive; -k: self-signed c
   Pass your own id (8-32 hex) with ?id= so that a retry after a dropped connection returns the
   same job instead of running the command again. ?timeout=SECONDS kills it after that.
   JSON: Content-Type application/json, {{"cmd": "...", "on": "NAME", "cwd": "...", "stdin": "..."}}.
+  &raw=1: only the output (exit code and state in X-Exit-Code, X-Done, X-Next-Offset).
 FILES: curl -sk '{base}/file?on=NAME&path=/etc/hostname'   |   curl -sk -T ./f '{base}/file?on=NAME&path=/root/f'
+CHECK: curl -sk '{base}/doctor?on=NAME'     what is wrong with a server's FATLLM, and what was repaired
 MCP:  {base}/mcp  (tools list_servers, run_command, job_status, read_file, write_file, server_info)
 
 TIPS: use non-interactive flags (apt-get -y); output over {maxout} bytes is cut in the middle (the
 full log path is shown); commands keep running if the agent restarts. Owner commands on the hub:
-fatllm, fatllm key, fatllm add-server NAME, fatllm rotate, fatllm off.
+fatllm, fatllm key, fatllm add-server NAME, fatllm doctor, fatllm rotate, fatllm off.
+Some sites answer only inside one country: run those commands on the server that is there. A server
+that is OFFLINE comes back by itself when its network does; ask again after a minute.
 """.format(base=base, hub=NAME, servers="\n".join(lines), wait=DEFAULT_WAIT, maxwait=MAX_WAIT,
            maxout=MAX_OUTPUT)
 
@@ -1292,6 +2163,7 @@ main() {
 set -euo pipefail
 HUB='@@HUB@@' JOIN='@@JOIN@@' NAME='@@NAME@@' NODE_TOKEN='@@NODE_TOKEN@@' PIN='@@PIN@@'
 SNI='@@SNI@@' SNIS='@@SNIS@@'   # TLS name that reached the hub from here; the others to try later
+ALT='@@ALT@@' VIA_ALT='@@VIA_ALT@@'   # the hub's second address (by name, port 443), if it has one
 # the join line saved this script in root's home; it holds a secret, so it does not stay there
 case "${BASH_SOURCE[0]:-}" in */.fatllm-join) rm -f "${BASH_SOURCE[0]}" ;; esac
 if [ -t 1 ]; then G=$'\033[38;5;86m' C=$'\033[38;5;117m' Y=$'\033[38;5;221m' RD=$'\033[38;5;210m' B=$'\033[1m' D=$'\033[2m' R=$'\033[0m'
@@ -1322,7 +2194,15 @@ BASE="$HUB"
 if [ -n "$PROXY" ]; then CURL+=(-x "$PROXY"); SNI=""
 elif [ -n "$PIN" ] && [ -n "$SNI" ]; then CURL+=(--resolve "$SNI:$HUBPORT:$HUBHOST"); BASE="https://$SNI:$HUBPORT"; fi
 [ -n "$PIN" ] && CURL+=(-k --pinnedpubkey "$PIN")
-fetch() { "${CURL[@]}" "$BASE/$JOIN/$1" -o "$2" </dev/null || die "could not download $1 from the hub"; }
+ACURL=(curl -fsS --retry 3 --max-time 120)
+if [ -n "$PROXY" ]; then ACURL+=(-x "$PROXY")
+elif [[ "$HUBHOST" =~ ^[0-9.]+$ ]]; then ACURL+=(--resolve "${ALT#https://}:443:$HUBHOST"); fi
+get_main() { "${CURL[@]}" "$BASE/$JOIN/$1" -o "$2" </dev/null; }
+get_alt() { [ -n "$ALT" ] && "${ACURL[@]}" "$ALT/$JOIN/$1" -o "$2" </dev/null; }
+fetch() {
+  if [ -n "$VIA_ALT" ]; then get_alt "$1" "$2" || get_main "$1" "$2"
+  else get_main "$1" "$2" || get_alt "$1" "$2"; fi || die "could not download $1 from the hub"
+}
 if [ -f /etc/fatllm/fatllm.env ] && grep -q '^FATLLM_ROLE=hub' /etc/fatllm/fatllm.env; then
   die "this server is a hub itself; to join another hub, run 'fatllm uninstall' here first"
 fi
@@ -1354,6 +2234,7 @@ FATLLM_NODE_TOKEN=$NODE_TOKEN
 FATLLM_HUB_CA=$CA
 FATLLM_HUB_SNI=$SNI
 FATLLM_HUB_SNIS=$SNIS
+FATLLM_HUB_ALT=$ALT
 FATLLM_PROXY=$PROXY
 FATLLM_STATE_DIR=/var/lib/fatllm
 FATLLM_LOG_DIR=/var/log/fatllm
@@ -1372,11 +2253,14 @@ ExecStart=$(command -v python3) /opt/fatllm/agent.py
 Restart=always
 RestartSec=3
 KillMode=process
+LimitNOFILE=65536
+TasksMax=infinity
+OOMPolicy=continue
 
 [Install]
 WantedBy=multi-user.target
 EOF
-rm -f /var/lib/fatllm/node.json
+rm -f /var/lib/fatllm/node.json /var/lib/fatllm/update-failed
 systemctl daemon-reload </dev/null
 systemctl enable fatllm >/dev/null 2>&1 </dev/null
 systemctl restart fatllm </dev/null
@@ -1390,15 +2274,16 @@ done
 warn "Installed; not connected yet. It keeps trying."
 why="$(sed -n 's/.*"error": "\([^"]*\)".*/\1/p' /var/lib/fatllm/node.json 2>/dev/null || true)"
 [ -n "$why" ] && warn "Last try: $why"
-warn "Check with: fatllm status"
+warn "See why: fatllm doctor"
 }
 main "$@"
 '''
 
 
-def join_script(join, hub_url, sni=""):
+def join_script(join, hub_url, sni="", via_alt=False):
     """The installer a new server downloads with its join token. Re-issues the node's token.
-    sni: the TLS name the join line got through with (the node starts with it)."""
+    sni: the TLS name the join line got through with (the node starts with it).
+    via_alt: it came through the hub's by-name address on 443."""
     node_token = new_token("node_")
 
     def upd(d):
@@ -1414,24 +2299,34 @@ def join_script(join, hub_url, sni=""):
     s = JOIN_SCRIPT
     for k, v in (("@@HUB@@", hub_url), ("@@JOIN@@", join["token"]), ("@@NAME@@", join["name"]),
                  ("@@NODE_TOKEN@@", node_token), ("@@PIN@@", pin), ("@@SNI@@", sni),
-                 ("@@SNIS@@", ",".join(COVERS) if pin else "")):
+                 ("@@SNIS@@", ",".join(COVERS) if pin else ""), ("@@ALT@@", NAME_URL),
+                 ("@@VIA_ALT@@", "1" if via_alt else "")):
         s = s.replace(k, v)
     return s
 
 
 def join_command(join_token, hub_url):
     """The one line the owner pastes on a new server. With a pinned hub it tries the cover names,
-    then the bare address, and runs the installer that came through (the pin makes sure it is
-    the hub's); each failed try prints curl's reason, which tells what the network blocks."""
+    then the bare address, then the hub's by-name address on 443, and runs the installer that came
+    through (the pin, or the public certificate, makes sure it is the hub's). Each failed try prints
+    curl's reason, which tells what the network blocks. A server without curl gets it first."""
+    need = ("command -v curl >/dev/null || { apt-get update -qq; apt-get install -y -qq curl || "
+            "dnf install -y -q curl || yum install -y -q curl; } >/dev/null 2>&1; ")
     pin = cert_pin(TLS_CERT) if MODE == "direct" and TLS_CERT else ""
     if not pin:
-        return "curl -fsS %s/%s | bash" % (hub_url, join_token)
+        return need + "curl -fsS %s/%s | bash" % (hub_url, join_token)
     u = urlsplit(hub_url)
     host, port = u.hostname, u.port or 443
-    return ("for h in %s; do curl -fsSk --connect-timeout 10 --pinnedpubkey '%s' --resolve \"$h:%d:%s\" "
-            "\"https://$h:%d/%s?sni=$h\" -o ~/.fatllm-join && break; done && bash ~/.fatllm-join "
-            "|| echo 'FATLLM: not joined; send this screen to your AI'"
-            % (" ".join(COVERS + [host]), pin, port, host, port, join_token))
+    alt = ""
+    if NAME_URL:
+        name = urlsplit(NAME_URL).hostname
+        fix = " --resolve '%s:443:%s'" % (name, host) if re.match(r"^[0-9.]+$", host) else ""
+        alt = " || curl -fsS --connect-timeout 10%s '%s/%s' -o ~/.fatllm-join" % (fix, NAME_URL, join_token)
+    return need + (
+        "for h in %s; do curl -fsSk --connect-timeout 10 --pinnedpubkey '%s' --resolve \"$h:%d:%s\" "
+        "\"https://$h:%d/%s?sni=$h\" -o ~/.fatllm-join && break; done%s && bash ~/.fatllm-join "
+        "|| echo 'FATLLM: not joined; send this screen to your AI'"
+        % (" ".join(COVERS + [host]), pin, port, host, port, join_token, alt))
 
 
 def parse_duration(value):
@@ -1452,6 +2347,10 @@ def parse_duration(value):
 
 class BodyTooLarge(Exception):
     pass
+
+
+class BadBody(Exception):
+    """The request's body is malformed or ended early."""
 
 
 def failed_too_often(ip):
@@ -1481,6 +2380,8 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "fatllm"
     sys_version = ""
     timeout = 120  # per socket read/write, so a stalled client cannot hold a thread for ever
+    disable_nagle_algorithm = True   # short answers leave at once
+    keep = False
 
     def log_message(self, fmt, *args):  # request lines carry the key: never log them
         pass
@@ -1531,6 +2432,7 @@ class Handler(BaseHTTPRequestHandler):
     def send(self, code, body, ctype="text/plain; charset=utf-8", headers=None):
         if isinstance(body, str):
             body = body.encode("utf-8")
+        keep = self.keep and self._consumed
         self.drain()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -1538,13 +2440,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Connection", "close")
+        if not keep:
+            self.send_header("Connection", "close")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
-        self.close_connection = True
+        self.close_connection = not keep
 
     def send_json(self, code, obj, headers=None):
         self.send(code, json.dumps(obj, ensure_ascii=False, indent=1) + "\n", "application/json; charset=utf-8",
@@ -1562,8 +2465,11 @@ class Handler(BaseHTTPRequestHandler):
             while True:
                 line = self.rfile.readline(65537)
                 if not line:
-                    raise ValueError("unexpected end of body")
-                size = int(line.split(b";")[0].strip() or b"0", 16)
+                    raise BadBody("it ended early")
+                try:
+                    size = int(line.split(b";")[0].strip() or b"0", 16)
+                except ValueError:
+                    raise BadBody("bad chunk size")
                 if size == 0:
                     while True:
                         trailer = self.rfile.readline(65537)
@@ -1575,7 +2481,7 @@ class Handler(BaseHTTPRequestHandler):
                 while remaining:
                     chunk = self.rfile.read(min(remaining, 65536))
                     if not chunk:
-                        raise ValueError("unexpected end of body")
+                        raise BadBody("it ended early")
                     remaining -= len(chunk)
                     total += len(chunk)
                     if limit and total > limit:
@@ -1583,13 +2489,16 @@ class Handler(BaseHTTPRequestHandler):
                     yield chunk
                 self.rfile.readline()
         else:
-            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                raise BadBody("bad Content-Length")
             if limit and n > limit:
                 raise BodyTooLarge()
             while n > 0:
                 chunk = self.rfile.read(min(n, 65536))
                 if not chunk:
-                    raise ValueError("unexpected end of body")
+                    raise BadBody("it ended early")
                 n -= len(chunk)
                 yield chunk
             self._consumed = True
@@ -1652,6 +2561,16 @@ class Handler(BaseHTTPRequestHandler):
         """The address servers join and dial: the plain one, never the by-name one."""
         return PUBLIC_URL or self.root()
 
+    def pinned_cert(self):
+        """This hub's certificate (PEM) when a client must pin it: self-signed, and not asked by name."""
+        if not (TLS_CERT and TLS_KEY) or self.root() == NAME_URL:
+            return ""
+        try:
+            with open(TLS_CERT) as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
     # --- dispatch
     def do_GET(self):
         self.route()
@@ -1672,6 +2591,7 @@ class Handler(BaseHTTPRequestHandler):
         ip = self.client_ip()
         self.want_json = False
         self._consumed = False
+        self.keep = False
         try:
             kind, rec, self.token, path = self.authorize()
             if not kind:
@@ -1694,6 +2614,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(e)
         except BodyTooLarge:
             return self.send(413, "body too large\n")
+        except BadBody as e:
+            return self.send(400, "error: the request body is broken: %s\n" % e)
         except (BrokenPipeError, ConnectionResetError, socket.timeout):
             self.close_connection = True
         except Exception as e:  # keep serving; tell the caller what broke
@@ -1711,7 +2633,7 @@ class Handler(BaseHTTPRequestHandler):
     def route_key(self, key, path, q):
         m = self.command
         get = m in ("GET", "HEAD")
-        if key.get("ro"):   # a read-only key: no run, no write, no kill, no admin changes
+        if key.get("ro"):   # no run, no write, no kill, no admin changes (ro_check() guards the ops too)
             mutating = ((path == "/run" and m == "POST") or (path == "/file" and m in ("PUT", "POST"))
                         or re.match(r"^/job/[0-9a-f]{8,32}/kill/?$", path)
                         or (path.startswith("/admin/") and m == "POST"))
@@ -1745,11 +2667,11 @@ class Handler(BaseHTTPRequestHandler):
         if jm:
             if jm.group(2) and m in ("POST", "DELETE"):
                 r = call(self.target(q), "job", {"id": jm.group(1), "kill": True, "wait": 5}, self.ctx)
-                return self.reply_job(r, self.want_json)
+                return self.reply_job(r, q)
             if not jm.group(2) and get:
                 r = call(self.target(q), "job", {"id": jm.group(1), "offset": q.get("offset", 0),
                                                  "wait": q.get("wait", 30)}, self.ctx)
-                return self.reply_job(r, self.want_json)
+                return self.reply_job(r, q)
         if path == "/jobs" and get:
             r = call(self.target(q), "jobs", {}, self.ctx)
             if self.want_json:
@@ -1767,10 +2689,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, call(self.target(q), "info", {}, self.ctx))
         if path == "/stats" and get:
             s = call(self.target(q), "stats", {}, self.ctx)
-            s.update({"mode": MODE, "expires": key.get("expires", 0), "key_name": key["name"], "port": PORT,
+            s.update({"mode": MODE, "expires": key.get("expires", 0), "key_name": key["name"], "ro": bool(key.get("ro")),
+                      "port": PORT,
                       "hub": NAME, "name_url": NAME_URL, "fatllm_cli": bool(shutil.which("fatllm") or os.path.exists(
                           "/usr/local/bin/fatllm"))})
             return self.send_json(200, s)
+        if path == "/doctor" and get:
+            return self.send_json(200, call(self.target(q), "doctor", {}, self.ctx))
         if path == "/audit" and get:
             return self.send_json(200, {"entries": read_audit(clamp(q.get("n", 300), 1, 3000, 300),
                                                               q.get("on") or None)})
@@ -1805,14 +2730,18 @@ class Handler(BaseHTTPRequestHandler):
         r = call(self.target(q, params), "run", {
             "cmd": cmd, "cwd": opt("cwd"), "stdin": params.get("stdin"), "timeout": opt("timeout", 0),
             "wait": opt("wait", DEFAULT_WAIT), "id": opt("id")}, self.ctx)
-        return self.reply_job(r, self.want_json)
+        return self.reply_job(r, q)
 
-    def reply_job(self, r, want_json):
-        headers = {"X-Job": r["job"], "X-Server": r.get("server") or NAME}
+    def reply_job(self, r, q):
+        headers = {"X-Job": r["job"], "X-Server": r.get("server") or NAME,
+                   "X-Done": {True: "yes", False: "no"}.get(r.get("done"), "unknown"),
+                   "X-Next-Offset": str(r.get("next_offset") or 0)}
         if r.get("done"):
             headers["X-Exit-Code"] = str(r["exit_code"])
-        if want_json:
+        if self.want_json:
             return self.send_json(200, r, headers)
+        if truthy(q.get("raw", "")):        # only the output; the rest is in the headers
+            return self.send(200, r.get("output") or "", headers=headers)
         on = r.get("server") if r.get("server") not in (None, NAME) else ""
         hint = "check: curl -sk '%s/job/%s?wait=60%s'" % (self.base(), r["job"], "&on=" + on if on else "")
         return self.send(200, format_result(r, hint), headers=headers)
@@ -1825,12 +2754,29 @@ class Handler(BaseHTTPRequestHandler):
         if st["type"] == "dir":
             d = call(on, "list", {"path": path}, self.ctx)
             return self.send_json(200, d) if self.want_json else self.send(200, list_dir_text(d))
-        first = call(on, "read", {"path": path, "offset": 0, "length": CHUNK}, self.ctx)
-        size = first["size"]
+        # "Range: bytes=N-" continues a download that stopped
+        m = re.match(r"^bytes=(\d+)-$", (self.headers.get("Range") or "").strip())
+        etag = '"%x-%x"' % (st.get("size", 0), int(float(st.get("mtime") or 0) * 1000))
+        if self.headers.get("If-Range") not in (None, etag):
+            m = None                        # it changed meanwhile: the whole file again
+        start = clamp(m.group(1), 0, 1 << 62, 0) if m else 0
+        if start and start >= st.get("size", 0):
+            return self.send(416, "nothing after byte %d\n" % start,
+                             headers={"Content-Range": "bytes */%d" % st.get("size", 0)})
+        first = call(on, "read", {"path": path, "offset": start, "length": CHUNK}, self.ctx)
+        whole = bool(first.get("eof"))
+        size = start + len(b64d(first["data"])) if whole else first["size"]
+        known = whole or size > start + CHUNK      # a big /proc file: its size shows only at its end
+        ranged = bool(m) and known and size > 0
         self.drain()
-        self.send_response(200)
+        self.send_response(206 if ranged else 200)
         self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Length", str(size))
+        if known:
+            self.send_header("Content-Length", str(size - start))
+        if ranged:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, size - 1, size))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", etag)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         if truthy(q.get("download", "")):
@@ -1841,14 +2787,19 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         if self.command == "HEAD":
             return
-        sent, chunk = 0, first
+        at, chunk = start, first
         while True:
-            data = b64d(chunk["data"])[:max(0, size - sent)]
+            data = b64d(chunk["data"])
+            if known:
+                data = data[:max(0, size - at)]
             self.wfile.write(data)
-            sent += len(data)
-            if sent >= size or not data or chunk.get("eof"):
+            at += len(data)
+            if (known and at >= size) or not data or chunk.get("eof"):
                 break
-            chunk = call(on, "read", {"path": path, "offset": sent, "length": CHUNK, "log": "0"}, self.ctx)
+            try:
+                chunk = call(on, "read", {"path": path, "offset": at, "length": CHUNK, "log": "0"}, self.ctx)
+            except OpError:
+                return      # the answer has begun: closing early tells the client that a part is missing
 
     def h_put_file(self, q):
         on = self.target(q)
@@ -1856,7 +2807,12 @@ class Handler(BaseHTTPRequestHandler):
         mode = q.get("mode")
         append = truthy(q.get("append", ""))
         if not on or on == NAME:   # here: stream straight to disk
-            path, n = write_file(path, self.body_chunks(), parse_mode(mode), append)
+            try:
+                path, n = write_file(path, self.body_chunks(), parse_mode(mode), append)
+            except (ConnectionError, socket.timeout):
+                raise
+            except OSError as e:
+                raise disk_error("write", path, e)
             audit({"a": "write", "on": NAME, "path": path, "bytes": n, "ip": self.ctx["ip"], "key": self.ctx["who"]})
             return self.send_json(200, {"path": path, "bytes": n, "server": NAME})
         ensure_dirs(SPOOL_DIR)  # another server: spool here, then send in chunks
@@ -1874,16 +2830,15 @@ class Handler(BaseHTTPRequestHandler):
                             break
                         call(on, "write", {"path": path, "data": b64e(data), "append": True, "mode": mode}, self.ctx)
                     return self.send_json(200, {"path": path, "bytes": size, "server": on})
-                first = True
-                while True:
+                sent, upload = 0, secrets.token_hex(8)
+                while sent < size or sent == 0:
                     data = f.read(CHUNK)
-                    if not data and not first:
-                        break
-                    call(on, "write", {"path": path, "data": b64e(data), "part": True, "append": not first}, self.ctx)
-                    first = False
+                    call(on, "write", {"path": path, "data": b64e(data), "part": True, "append": sent > 0,
+                                       "offset": sent, "upload": upload}, self.ctx)
+                    sent += len(data)
                     if not data:
                         break
-            r = call(on, "commit", {"path": path, "mode": mode}, self.ctx)
+            r = call(on, "commit", {"path": path, "mode": mode, "size": size, "upload": upload}, self.ctx)
             return self.send_json(200, {"path": r["path"], "bytes": r["bytes"], "server": on})
         finally:
             try:
@@ -1913,6 +2868,7 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             return self.send(404, "client script not installed\n")
         script = script.replace('BAKED_KEY=""', 'BAKED_KEY="%s"' % self.base(), 1)
+        script = script.replace('BAKED_CERT=""', 'BAKED_CERT="%s"' % self.pinned_cert(), 1)
         return self.send(200, script, "text/x-shellscript; charset=utf-8")
 
     def h_mcp(self):
@@ -2023,6 +2979,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"ok": True})
             detached("sleep 2; exec %s off" % shlex.quote(fat))
             return
+        if path == "/admin/update":             # the panel's "update everything"
+            fat = shutil.which("fatllm") or "/usr/local/bin/fatllm"
+            if not os.path.exists(fat):
+                raise OpError(409, "the fatllm command is not installed here")
+            audit({"a": "update", "key": who, "ip": ip, "on": NAME, "detail": "asked for in the panel"})
+            log = os.path.join(STATE_DIR, "update.log")
+            quiet_unlink(log)
+            detached("(sleep 1; umask 077; NO_COLOR=1 TERM=dumb %s update; echo \"[exit $?]\") >%s 2>&1" % (
+                shlex.quote(fat), shlex.quote(log)))
+            return self.send_json(200, {"started": True, "version": VERSION, "log": log})
         if path == "/admin/servers":
             name = str(body.get("name") or "").strip()
             if not NAME_RE.match(name) or name == NAME:
@@ -2063,83 +3029,101 @@ class Handler(BaseHTTPRequestHandler):
             audit({"a": "server-remove", "key": who, "ip": ip, "name": name})
             return self.send_json(200, result)
         if path == "/admin/servers/update":
-            files = {}
-            for fname, p in (("agent.py", os.path.abspath(__file__)), ("ui.sh", UI_FILE), ("fatllm", CLI_FILE)):
-                try:
-                    with open(p, "rb") as f:
-                        files[fname] = b64e(f.read())
-                except OSError:
-                    pass
-            out = {}
-            for n in STORE.data()["nodes"]:
-                if not link_for(n["name"]).online():
-                    out[n["name"]] = "offline"
-                    continue
-                try:
-                    call(n["name"], "update", {"files": files}, self.ctx)
-                    out[n["name"]] = "updated"
-                except OpError as e:
-                    out[n["name"]] = "error: %s" % e.message
-            return self.send_json(200, {"version": VERSION, "servers": out})
+            files, only = update_files(), str(body.get("name") or "")
+
+            def one(name):
+                if not link_for(name).online():
+                    mark_update(name, True)      # it gets the new version when it is back
+                    return "offline"
+                mark_update(name, False)
+                call(name, "update", {"files": files}, self.ctx)
+                return "updated"
+            names = [n["name"] for n in STORE.data()["nodes"] if only in ("", n["name"])]
+            if only and not names:
+                raise OpError(404, "no server named %s" % only)
+            return self.send_json(200, {"version": VERSION, "servers": on_nodes(names, one)})
         if path == "/admin/servers/rehome":
-            url = str(body.get("url") or "").rstrip("/")
-            out = {}
-            for n in STORE.data()["nodes"]:
-                if not link_for(n["name"]).online():
-                    out[n["name"]] = "offline"
-                    continue
-                try:
-                    call(n["name"], "set_hub", {"url": url, "ca": str(body.get("ca") or "")}, self.ctx)
-                    out[n["name"]] = "moved"
-                except OpError as e:
-                    out[n["name"]] = "error: %s" % e.message
-            return self.send_json(200, {"url": url, "servers": out})
+            url, ca = str(body.get("url") or "").rstrip("/"), str(body.get("ca") or "")
+
+            def move(name):
+                if not link_for(name).online():
+                    return "offline"
+                call(name, "set_hub", {"url": url, "ca": ca}, self.ctx)
+                return "moved"
+            return self.send_json(200, {"url": url, "servers": on_nodes(
+                [n["name"] for n in STORE.data()["nodes"]], move)})
         raise OpError(404, "unknown admin action")
 
     # --- nodes talking to the hub
     def route_node(self, node, path):
         name = node["name"]
+        # a 2.1 node keeps its connection open between calls (not through a proxy in front of us)
+        self.keep = bool(self.headers.get("X-Fatllm-Keep")) and not self.headers.get("X-Forwarded-For")
         if path == "/node/poll" and self.command == "POST":
             body = self.read_json(1 << 20)
             lk = link_for(name)
             with lk.cond:
                 first_contact = not lk.last_seen   # tested and set atomically, so two first polls don't both fire
-                lk.polling += 1
                 lk.last_seen = time.time()
                 if isinstance(body.get("info"), dict):
                     lk.info = body["info"]
-            items = []
-            try:
-                deadline = time.time() + clamp(body.get("wait", POLL_WAIT), 0, 30, POLL_WAIT)
-                with lk.cond:
-                    while not lk.queue:
-                        left = deadline - time.time()
-                        if left <= 0:
-                            break
-                        lk.cond.wait(left)
-                    while lk.queue and len(items) < 16:
-                        items.append(lk.queue.popleft())
-            finally:
-                with lk.cond:
-                    lk.polling -= 1
+            for d in body.get("done") or []:
+                if isinstance(d, dict):
+                    remote_done(name, d.get("job"), d.get("exit"), d.get("secs"))
+            acks = isinstance(body.get("got"), list)
+            turn = lk.arrived(body["got"] if acks else None)
+            wait = clamp(body.get("wait", POLL_WAIT), 0, 30, POLL_WAIT)
             if first_contact:
                 STORE.modify(lambda d: d.update(joins=[j for j in d["joins"] if j["name"] != name]))
                 audit({"a": "server-online", "on": name, "ip": self.client_ip()})
+            if node.get("update") and isinstance(body.get("info"), dict):
+                mark_update(name, False)
+                if body["info"].get("version") != VERSION:
+                    threading.Thread(target=late_update, args=(name,), daemon=True).start()
+
+            def answer(items):
+                return json.dumps({"requests": items, "hub": NAME, "hub_version": VERSION,
+                                   "url": PUBLIC_URL, "alt": NAME_URL, "beat": HEARTBEAT}).encode("utf-8")
+            beat = clamp(body.get("beat", 0), 0, 30, 0)
+            items = []
             try:
-                return self.send_json(200, {"requests": items, "hub": NAME, "hub_version": VERSION})
+                if not beat:
+                    items = lk.take(turn, wait, acks)
+                    return self.send(200, answer(items), "application/json; charset=utf-8")
+                # a space every few seconds until there is work: both sides notice a dead link soon
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Transfer-Encoding", "chunked")
+                if not self.keep:
+                    self.send_header("Connection", "close")
+                self.end_headers()
+                end = time.time() + wait
+                while not items:
+                    items = lk.take(turn, min(beat, max(0, end - time.time())), acks)
+                    if items or time.time() >= end or lk.turn != turn:
+                        break
+                    self.wfile.write(b"1\r\n \r\n")
+                data = answer(items)
+                self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(data), data))
+                self.close_connection = not self.keep
+                return
             except Exception:
-                with lk.cond:   # the node went away: keep its work for the next poll
-                    for it in reversed(items):
-                        lk.queue.appendleft(it)
-                    lk.cond.notify_all()
+                lk.put_back(items, acks)    # the node went away: keep its work for the next poll
+                self.close_connection = True
+                if beat:
+                    return              # the answer has begun: nothing more can be said here
                 raise
         if path == "/node/result" and self.command == "POST":
             body = self.read_json(MAX_JSON)
             lk = link_for(name)
             lk.last_seen = time.time()
+            for d in body.get("done") or []:
+                if isinstance(d, dict):
+                    remote_done(name, d.get("job"), d.get("exit"), d.get("secs"))
             for r in body.get("results") or []:
                 with lk.cond:
                     p = lk.pending.pop(r.get("rid"), None)
+                    lk.sent.pop(r.get("rid"), None)
                 if p:
                     p[1].update(r)
                     p[0].set()
@@ -2161,7 +3145,9 @@ class Handler(BaseHTTPRequestHandler):
             sni = str(q.get("sni") or "")[:253]
             audit({"a": "join-download", "name": join["name"], "ip": self.client_ip(),
                    "detail": "TLS name " + sni if HOST_RE.match(sni) else ""})
-            return self.send(200, join_script(join, self.node_url(), sni), "text/x-shellscript; charset=utf-8")
+            via_alt = bool(NAME_URL) and self.root() == NAME_URL
+            return self.send(200, join_script(join, self.node_url(), sni, via_alt),
+                             "text/x-shellscript; charset=utf-8")
         files = {"/agent.py": os.path.abspath(__file__), "/ui.sh": UI_FILE, "/fatllm": CLI_FILE,
                  "/hub.pem": TLS_CERT}
         p = files.get(path)
@@ -2177,7 +3163,29 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128
     ssl_ctx = None
+    slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(False):       # a flood: drop it instead of filling the memory
+            return self.shutdown_request(request)
+        try:
+            ThreadingMixIn.process_request(self, request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            ThreadingMixIn.process_request_thread(self, request, client_address)
+        finally:
+            self.slots.release()
+
+    def handle_error(self, request, client_address):
+        e = sys.exc_info()[1]
+        if not isinstance(e, (OSError, ssl.SSLError)):      # broken connections are everyday business
+            print("request failed: %s: %s" % (type(e).__name__, e), file=sys.stderr, flush=True)
 
     def finish_request(self, request, client_address):
         # The TLS handshake happens here, in the worker thread: a slow or broken client never
@@ -2199,9 +3207,11 @@ class Server(ThreadingMixIn, HTTPServer):
 
 
 def hub_main():
-    ensure_dirs(STATE_DIR, JOBS_DIR, SPOOL_DIR, LOG_DIR)
+    ensure_dirs(STATE_DIR, JOBS_DIR, SPOOL_DIR, PARTS_DIR, LOG_DIR)
     STORE.data()  # create keys.json (or migrate a version 1 key) before the first request
     cli_token(create=True)
+    adopt_jobs()
+    threading.Thread(target=housekeeping, daemon=True).start()
     Server.address_family = socket.AF_INET6 if ":" in LISTEN else socket.AF_INET
     httpd = Server((LISTEN, PORT), Handler)
     scheme = "http"
@@ -2226,11 +3236,10 @@ def node_status(**kw):
     kw.setdefault("time", now())
     kw.setdefault("hub", HUB_URL)
     kw.setdefault("name", NAME)
+    kw.setdefault("version", VERSION)
+    kw.setdefault("pid", os.getpid())
     try:
-        tmp = os.path.join(STATE_DIR, "node.json.tmp")
-        with open(tmp, "w") as f:
-            json.dump(kw, f)
-        os.replace(tmp, os.path.join(STATE_DIR, "node.json"))
+        write_atomic(os.path.join(STATE_DIR, "node.json"), json.dumps(kw), sync=False)
     except OSError:
         pass
 
@@ -2241,179 +3250,385 @@ class HubHTTPError(Exception):
         self.code = code
 
 
-class HubLink(object):
-    """The node's HTTPS calls to its hub (one connection per call; the hub closes each one).
+class Route(object):
+    """One way to the hub: where to connect, which TLS name to show and how the hub is recognised."""
 
-    A pinned hub (self-signed, hub.pem) is verified against its own certificate only, so the TLS
-    name can be a cover name: they are tried in turn (HUB_SNI first, then HUB_SNIS, then none) and
-    the one that works is written back to the settings file. A hub with a public certificate is
-    verified normally, by its real name. FATLLM_PROXY = an HTTP proxy on this server, used with
-    CONNECT, for networks where only a VPN client gets out."""
+    def __init__(self, kind, url, addr, port, sni, ctx, pins=()):
+        self.kind = kind            # hub | alt (by name, port 443) | old (before the hub moved)
+        self.host = urlsplit(url).hostname or ""      # Host header
+        self.addr, self.port = addr, port
+        self.sni, self.ctx, self.pins = sni, ctx, pins
+
+    def describe(self):
+        where = "%s:%d" % (self.addr, self.port)
+        how = "TLS name %s" % (self.sni or "none") if self.pins else "public certificate"
+        return "%s, %s%s" % (where, how, {"alt": ", by name", "old": ", old address"}.get(self.kind, ""))
+
+
+def tls_context(pinned):
+    if pinned:
+        # The peer must show exactly the certificate(s) in hub.pem; compared byte by byte after the
+        # handshake. The name is a cover, and a wrong clock on this server does not matter.
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    else:
+        ctx = ssl.create_default_context()
+    try:
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    except (AttributeError, ValueError):
+        pass
+    return ctx
+
+
+def pem_certs(path):
+    try:
+        with open(path) as f:
+            text = f.read()
+    except (OSError, ValueError):
+        return ()
+    found = re.findall(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", text, re.S)
+    try:
+        return tuple(ssl.PEM_cert_to_DER_cert(c) for c in found)
+    except ValueError:
+        return ()
+
+
+class HubLink(object):
+    """The node's HTTPS calls to its hub, over connections that stay open between calls.
+
+    There are several ways to the same hub and they are tried in turn; the one that works is kept:
+      1. its own address with a pinned certificate, showing one of several everyday TLS names
+         (HUB_SNI = the one that worked last, then HUB_SNIS, then none);
+      2. its by-name address on port 443 (public certificate), connecting to the same IP, so the
+         network's DNS is not needed;
+      3. the address it had before it moved.
+    A hub with a public certificate is reached by its real name instead of 1. FATLLM_PROXY = an HTTP
+    proxy on this server, used with CONNECT, for networks where only a VPN client gets out."""
 
     def __init__(self):
-        u = urlsplit(HUB_URL)
-        self.host, self.port = u.hostname or "", u.port or 443
-        self.pinned = bool(HUB_CA and os.path.exists(HUB_CA))
-        if self.pinned:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            ctx.check_hostname = False              # the name is a cover; the pinned certificate is the check
-            ctx.verify_mode = ssl.CERT_REQUIRED
-            ctx.load_verify_locations(cafile=HUB_CA)  # only the hub's own certificate is trusted
-            names = [HUB_SNI] + HUB_SNIS + [""]
-        else:
-            ctx = ssl.create_default_context()
-            names = [self.host]
-        try:
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        except (AttributeError, ValueError):
-            pass
-        self.ctx = ctx
-        self.names = []
-        for n in names:
-            if self.pinned and n and (n == self.host or not HOST_RE.match(n)):
-                n = ""                              # an address is never a TLS name: send none
-            if n not in self.names:
-                self.names.append(n)
+        self.lock = threading.Lock()
         self.i = 0
         self.fails = 0
         self.saved = HUB_SNI
-        self.lock = threading.Lock()
+        self.alt = HUB_ALT
+        self.idle = []              # (route, connection, since)
         pu = urlsplit(HUB_PROXY) if HUB_PROXY else None
         self.proxy = (pu.hostname, pu.port or 8080) if pu and pu.hostname else None
+        self.proxy_auth = ""
+        if self.proxy and pu.username:
+            self.proxy_auth = "Proxy-Authorization: Basic %s\r\n" % b64e(
+                ("%s:%s" % (unquote(pu.username), unquote(pu.password or ""))).encode("utf-8"))
+        self.build()
+
+    def build(self):
+        routes = self._address("hub", HUB_URL, HUB_CA, [HUB_SNI] + HUB_SNIS + [""])
+        hub = urlsplit(HUB_URL)
+        au = urlsplit(self.alt) if self.alt.startswith("https://") else None
+        if au and au.hostname and (au.hostname, au.port or 443) != (hub.hostname, hub.port or 443):
+            addr = hub.hostname if re.match(r"^[0-9.]+$|:", hub.hostname or "") else au.hostname
+            routes.append(Route("alt", self.alt, addr, au.port or 443, au.hostname, tls_context(False)))
+        if HUB_PREV:
+            routes += self._address("old", HUB_PREV, HUB_PREV_CA, [HUB_SNI] + HUB_SNIS[:2] + [""])
+        self.routes = routes
+
+    def _address(self, kind, url, ca, names):
+        u = urlsplit(url)
+        host, port = u.hostname or "", u.port or 443
+        pins = pem_certs(ca) if ca else ()
+        if not pins:
+            return [Route(kind, url, host, port, host, tls_context(False))]
+        ctx, out, seen = tls_context(True), [], set()
+        for n in names:
+            if n and (n == host or not HOST_RE.match(n)):
+                n = ""                              # an address is never a TLS name: send none
+            if n not in seen:
+                seen.add(n)
+                out.append(Route(kind, url, host, port, n, ctx, pins))
+        return out
 
     @property
-    def sni(self):
-        return self.names[self.i % len(self.names)]
+    def route(self):
+        return self.routes[self.i % len(self.routes)]
 
     def describe(self):
-        d = "TLS name %s" % (self.sni or "none") if self.pinned else "public certificate"
-        return d + (", proxy %s:%d" % self.proxy if self.proxy else "")
+        return self.route.describe() + (", proxy %s:%d" % self.proxy if self.proxy else "")
 
-    def _open(self, timeout, sni):
-        if self.proxy:
-            sock = socket.create_connection(self.proxy, timeout)
-            target = ("[%s]:%d" if ":" in self.host else "%s:%d") % (self.host, self.port)
-            try:
-                sock.sendall(("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n" % (target, target)).encode("ascii"))
-                resp = b""
-                while b"\r\n\r\n" not in resp:
-                    chunk = sock.recv(4096)
-                    if not chunk or len(resp) > 65536:
-                        raise OSError("the proxy closed the connection")
-                    resp += chunk
-                status = resp.split(b"\r\n", 1)[0].decode("latin-1")
-                if status.split(" ")[1:2] != ["200"]:
-                    raise OSError("the proxy refused: %s" % status)
-            except Exception:
-                sock.close()
-                raise
-        else:
-            sock = socket.create_connection((self.host, self.port), timeout)
+    def set_alt(self, url):
+        """The hub told its by-name address: keep it as a second way in."""
+        if url == self.alt or not re.match(r"^(https://[A-Za-z0-9.-]{1,253}(:\d{1,5})?)?$", url):
+            return
+        with self.lock:
+            now_on = self.route
+            self.alt = url
+            self.build()
+            self.i = next((i for i, r in enumerate(self.routes) if (r.kind, r.addr, r.port, r.sni) == (
+                now_on.kind, now_on.addr, now_on.port, now_on.sni)), 0)
+        persist_conf("FATLLM_HUB_ALT", url)
+
+    def open(self, route, timeout):
+        """A checked TLS connection over one route."""
+        where = self.proxy or (route.addr, route.port)
         try:
-            return self.ctx.wrap_socket(sock, server_hostname=sni or None)
+            sock = socket.create_connection(where, min(timeout, CONNECT_TIMEOUT))
+        except OSError as e:
+            e.no_connection = True          # other TLS names on the same address will not help
+            raise
+        try:
+            sock.settimeout(min(timeout, 20))
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if self.proxy:
+                self._connect(sock, route)
+            tls = route.ctx.wrap_socket(sock, server_hostname=route.sni or None)
         except Exception:
             sock.close()
             raise
+        if route.pins and tls.getpeercert(True) not in route.pins:
+            tls.close()
+            raise OSError("this is not the hub: another certificate (does the network intercept TLS?)")
+        return tls
+
+    def _connect(self, sock, route):
+        target = ("[%s]:%d" if ":" in route.addr else "%s:%d") % (route.addr, route.port)
+        sock.sendall(("CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n" % (target, target, self.proxy_auth)).encode("ascii"))
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            chunk = sock.recv(4096)
+            if not chunk or len(resp) > 65536:
+                raise OSError("the proxy closed the connection")
+            resp += chunk
+        status = resp.split(b"\r\n", 1)[0].decode("latin-1")
+        if status.split(" ")[1:2] != ["200"]:
+            raise OSError("the proxy refused: %s" % status)
+
+    def _idle(self, route):
+        with self.lock:
+            keep, found = [], None
+            for item in self.idle:
+                if time.time() - item[2] > 50 or item[0] not in self.routes:
+                    item[1].close()
+                elif found is None and item[0] is route:
+                    found = item[1]
+                else:
+                    keep.append(item)
+            self.idle = keep
+            return found
+
+    def _talk(self, conn, path, body, timeout):
+        conn.sock.settimeout(timeout)
+        conn.request("POST", "/" + NODE_TOKEN + path, body=body, headers={
+            "Content-Type": "application/json", "X-Fatllm-Keep": "1"})
+        r = conn.getresponse()
+        return r.status, r.read(), r.will_close
 
     def post(self, path, obj, timeout):
-        sni = self.sni
+        route = self.route
         body = json.dumps(obj).encode("utf-8")
-        try:
-            conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
-            conn.sock = self._open(timeout, sni)
+        answer = None
+        conn = self._idle(route)
+        if conn:                            # it may have been closed meanwhile: then a new one, once
             try:
-                conn.request("POST", "/" + NODE_TOKEN + path, body=body, headers={"Content-Type": "application/json"})
-                r = conn.getresponse()
-                data = r.read()
-            finally:
+                answer = self._talk(conn, path, body, timeout)
+            except socket.timeout:
                 conn.close()
-        except Exception:
-            self._failed(sni)
+                self._failed(route, None)
+                raise
+            except (OSError, http.client.HTTPException, ValueError, AttributeError):
+                conn.close()
+        try:
+            if answer is None:
+                conn = http.client.HTTPConnection(route.host, route.port)
+                conn.auto_open = 0
+                conn.sock = self.open(route, timeout)
+                answer = self._talk(conn, path, body, timeout)
+        except Exception as e:
+            conn.close()
+            self._failed(route, e)
             raise
-        self._worked(sni)
-        if r.status != 200:
-            raise HubHTTPError(r.status)
+        status, data, closing = answer
+        if closing:
+            conn.close()
+        else:
+            with self.lock:
+                self.idle.append((route, conn, time.time()))
+        if status != 200 and (route.kind != "hub" or status in (502, 503, 504)):
+            self._failed(route, None)       # a web server in front answers, but not the hub behind it
+            raise OSError("%s answered %s, not the hub" % (route.addr, status))
+        self._worked(route)
+        if status != 200:
+            raise HubHTTPError(status)
         return json.loads(data.decode("utf-8") or "{}")
 
     def post_any(self, path, obj, timeout):
-        """Try every name once (for one-off calls such as leave)."""
+        """Try every way once (for one-off calls such as leave)."""
         last = None
-        for _ in range(len(self.names)):
+        for i in range(len(self.routes)):
+            with self.lock:
+                self.i, self.fails = i, 0
             try:
                 return self.post(path, obj, timeout)
             except HubHTTPError:
                 raise
             except Exception as e:
                 last = e
-                with self.lock:
-                    self.i += 1
-                    self.fails = 0
         raise last
 
-    def _failed(self, sni):
+    def _failed(self, route, error):
         with self.lock:
-            if sni != self.sni:
+            if route is not self.route:
                 return                      # another call already moved on
             self.fails += 1
-            if self.fails >= 2 and len(self.names) > 1:
-                self.i += 1                 # this name seems blocked: try the next one
-                self.fails = 0
+            if self.fails < 2 or len(self.routes) < 2:
+                return
+            self.fails = 0
+            if getattr(error, "no_connection", False) and not self.proxy:
+                for step in range(1, len(self.routes)):     # this address is out of reach: try another one
+                    r = self.routes[(self.i + step) % len(self.routes)]
+                    if (r.addr, r.port) != (route.addr, route.port):
+                        self.i = (self.i + step) % len(self.routes)
+                        return
+            self.i = (self.i + 1) % len(self.routes)        # this name seems blocked: the next one
 
-    def _worked(self, sni):
+    def _worked(self, route):
         with self.lock:
             self.fails = 0
-            if not self.pinned or sni == self.saved:
+            if route.kind != "hub" or not route.pins or route.sni == self.saved:
                 return
-            self.saved = sni
-        if persist_conf("FATLLM_HUB_SNI", sni):
-            print("the hub is reached with TLS name %s; remembered" % (sni or "none"), flush=True)
+            self.saved = route.sni
+        if persist_conf("FATLLM_HUB_SNI", route.sni):
+            print("the hub is reached with TLS name %s; remembered" % (route.sni or "none"), flush=True)
+
+    def go_home(self):
+        """On a detour: is the hub's own address back? Then use it again."""
+        with self.lock:
+            if self.route.kind == "hub":
+                return False
+            home = next((i for i, r in enumerate(self.routes) if r.sni == self.saved), 0)
+            route = self.routes[home]
+        try:
+            self.open(route, 10).close()
+        except Exception:
+            return False
+        with self.lock:
+            self.i, self.fails = home, 0
+        return True
+
+    def test(self):
+        """Try every way to the hub once: [(description, "" or the error)]. For `fatllm doctor`."""
+        out = []
+        for route in self.routes:
+            try:
+                self.open(route, 12).close()
+                out.append((route.describe(), ""))
+            except Exception as e:
+                out.append((route.describe(), str(getattr(e, "reason", None) or e or type(e).__name__)))
+        return out
 
 
 def node_main():
     if not HUB_URL or len(NODE_TOKEN) < 20:
         sys.exit("FATLLM_HUB and FATLLM_NODE_TOKEN are needed; join again from the hub.")
-    ensure_dirs(STATE_DIR, JOBS_DIR, LOG_DIR)
+    ensure_dirs(STATE_DIR, JOBS_DIR, PARTS_DIR, LOG_DIR)
+    adopt_jobs()
+    threading.Thread(target=housekeeping, daemon=True).start()
     link = HubLink()
-    post = link.post
-    workers = threading.BoundedSemaphore(32)
+    workers = threading.BoundedSemaphore(200)
     print("fatllm %s node '%s' -> %s (%s)" % (VERSION, NAME, HUB_URL, link.describe()), flush=True)
 
-    def handle(item):
-        try:
+    def answer(res):
+        for attempt in range(8):
             try:
-                data = local_op(item.get("op"), item.get("args") or {}, item.get("ctx") or {})
-                res = {"rid": item.get("rid"), "ok": True, "data": data}
-            except OpError as e:
-                res = {"rid": item.get("rid"), "ok": False, "code": e.code, "error": e.message}
-            except Exception as e:
-                res = {"rid": item.get("rid"), "ok": False, "code": 500, "error": "%s: %s" % (type(e).__name__, e)}
-            for attempt in range(5):
-                try:
-                    post("/node/result", {"results": [res]}, 120)
-                    break
-                except Exception:
-                    time.sleep(1 + attempt * 2)
+                return link.post("/node/result", {"results": [res]}, 60)
+            except HubHTTPError:
+                return None
+            except Exception:
+                time.sleep(min(1 + attempt * 2, 10))
+
+    def handle(item):
+        rid = item.get("rid")
+        try:
+            data = local_op(item.get("op"), item.get("args") or {}, item.get("ctx") or {})
+            res = {"rid": rid, "ok": True, "data": data}
+        except OpError as e:
+            res = {"rid": rid, "ok": False, "code": e.code, "error": e.message}
+        except Exception as e:
+            res = {"rid": rid, "ok": False, "code": 500, "error": "%s: %s" % (type(e).__name__, e)}
         finally:
             workers.release()
+        answer(res)
 
-    backoff = 1
-    info_at = 0
-    connected = False
+    def tell_done():
+        """Tell the hub about finished commands at once, so its activity log is right even when
+        nobody asks for them again."""
+        while True:
+            DONE_EVENT.wait()
+            time.sleep(0.2)
+            DONE_EVENT.clear()
+            news = list(DONE_NEWS)
+            if not news:
+                continue
+            try:
+                link.post("/node/result", {"results": [], "done": news}, 30)
+                for _ in news:
+                    DONE_NEWS.popleft()
+            except Exception:
+                time.sleep(5)
+                DONE_EVENT.set()
+
+    threading.Thread(target=tell_done, daemon=True).start()
+    backoff, info_at, home_at, old_at = 1, 0, time.time(), time.time()
+    connected = beats = False
+    got = []                # requests of the last answer: the hub sends again what we do not confirm
+    seen = deque(maxlen=5000)
     while True:
         try:
-            body = {"wait": POLL_WAIT if connected else 0}   # the first poll answers at once
+            wait = POLL_WAIT if connected else 0        # the first poll answers at once
+            body = {"wait": wait, "got": got}
+            patience = wait + 20
+            if beats and wait and link.route.pins:      # (a web server in between could hold the beats back)
+                body["beat"] = HEARTBEAT
+                patience = HEARTBEAT * 3 + 3
             if time.time() - info_at > 300 or not connected:
-                body["info"] = brief()
+                body["info"] = dict(brief(), via=link.describe())
+                note = failed_update()
+                if note:
+                    body["info"]["note"] = note
+            r = link.post("/node/poll", body, patience)
+            if "info" in body:
                 info_at = time.time()
-            r = post("/node/poll", body, POLL_WAIT + 20)
             if not connected:
-                print("connected to the hub", flush=True)
-            connected = True
+                print("connected to the hub (%s)" % link.describe(), flush=True)
+            connected, beats = True, bool(r.get("beat"))
             backoff = 1
             node_status(connected=True, last_ok=now(), hub_name=r.get("hub"), via=link.describe())
-            for item in r.get("requests") or []:
-                workers.acquire()
-                threading.Thread(target=handle, args=(item,), daemon=True).start()
+            if "alt" in r:
+                link.set_alt(str(r.get("alt") or ""))
+            items = [i for i in r.get("requests") or [] if isinstance(i, dict)]
+            got = [i.get("rid") for i in items]
+            for item in items:
+                if item.get("rid") in seen:
+                    continue                            # sent twice: it is already being worked on
+                seen.append(item.get("rid"))
+                if workers.acquire(False):
+                    threading.Thread(target=handle, args=(item,), daemon=True).start()
+                else:
+                    threading.Thread(target=answer, args=({
+                        "rid": item.get("rid"), "ok": False, "code": 429,
+                        "error": "this server is working on too many requests at once; try again"},),
+                        daemon=True).start()
+            if time.time() - home_at > 600:
+                home_at = time.time()
+                link.go_home()
+            if link.route.kind != "old" or r.get("url") != HUB_PREV:
+                old_at = time.time()
+            elif time.time() - old_at > MOVE_PATIENCE:
+                print("the hub did not move after all; back to %s" % HUB_PREV, flush=True)
+                old_at = time.time()
+                ca = ""
+                if HUB_PREV_CA:
+                    with open(HUB_PREV_CA) as f:
+                        ca = f.read()
+                op_set_hub({"url": HUB_PREV, "ca": ca}, {})
         except HubHTTPError as e:
             connected = False
             msg = ("the hub does not know this server any more (removed?); join again" if e.code == 404
@@ -2422,11 +3637,20 @@ def node_main():
             time.sleep(60 if e.code == 404 else min(backoff, 30))
             backoff = min(backoff * 2, 30)
         except Exception as e:
-            connected = False
+            was, connected = connected, False
             node_status(connected=False, error="cannot reach the hub (%s): %s" % (
                 link.describe(), getattr(e, "reason", None) or e or type(e).__name__), via=link.describe())
-            time.sleep(backoff)
-            backoff = min(backoff * 2, 30)
+            if not was:                                 # a link that just broke is tried again at once
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 30)
+
+
+def failed_update():
+    try:
+        with open(os.path.join(STATE_DIR, "update-failed")) as f:
+            return "the update to %s did not work here; version %s came back" % (f.read().strip()[:20], VERSION)
+    except OSError:
+        return ""
 
 
 # ============================================================================= admin CLI (used by `fatllm`)
@@ -2579,6 +3803,27 @@ def admin(argv):
         except Exception as e:
             raise OpError(503, "the hub did not answer (%s)" % (getattr(e, "reason", None) or e))
         print("left")
+    elif cmd == "version":
+        print(VERSION)
+    elif cmd == "doctor":                   # state, what, detail per line (unit separator)
+        args = {}
+        if ROLE == "hub":
+            try:
+                args["servers"] = local_api("GET", "/servers?json=1")["servers"]
+                print("\x1f".join(("good", "agent", "answers on port %d" % PORT)))
+            except OpError as e:
+                args["servers"] = []
+                print("\x1f".join(("bad", "agent", e.message)))
+            sys.stdout.flush()
+        res = op_doctor(args, {})
+        for c in res["checks"]:
+            print("\x1f".join((c["state"], c["what"], c["detail"].replace("\n", " "))))
+    elif cmd == "open-ports":               # open-ports [PORT...]: in this server's own firewall
+        for p in [int(x) for x in a if x.isdigit()] or open_ports():
+            for how, state in firewall(p):
+                print("%s %s %s" % (how, p, state))
+    elif cmd == "close-ports":              # take back what open-ports added
+        firewall_close({int(p) for p in a} if a else {p for _, p in firewall_holes()})
     elif cmd == "node":                     # this node's link state
         try:
             with open(os.path.join(STATE_DIR, "node.json")) as f:
@@ -2587,7 +3832,8 @@ def admin(argv):
             print("{}")
     else:
         sys.exit("admin commands: token [name], show [name], keys, add NAME [T], remove NAME, rotate [name], "
-                 "expire T [name], pin [cert], api METHOD /path [json], log [N] [server], node")
+                 "expire T [name], pin [cert], api METHOD /path [json], log [N] [server], node, doctor, version, "
+                 "open-ports [PORT...], close-ports [PORT...]")
 
 
 def main():

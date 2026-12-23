@@ -27,7 +27,7 @@ cmd="${args[0]:-}"; units=("${args[@]:1}")
 alive() { [ -f "$RUN/$1.pid" ] && kill -0 "$(cat "$RUN/$1.pid")" 2>/dev/null; }
 start() { local f="$UNITS/$1.service"; [ -f "$f" ] || return 1; alive "$1" && return 0
   local envf exe; envf="$(sed -n 's/^EnvironmentFile=//p' "$f")"; exe="$(sed -n 's/^ExecStart=//p' "$f")"
-  ( if [ -n "$envf" ]; then set -a; . "$envf"; set +a; fi; exec $exe ) >>"$RUN/$1.log" 2>&1 & echo $! > "$RUN/$1.pid"; }
+  ( if [ -n "$envf" ]; then set -a; . "$envf"; set +a; fi; exec $exe ) >>"$RUN/$1.log" 2>&1 9>&- & echo $! > "$RUN/$1.pid"; }
 stop() { if alive "$1"; then kill "$(cat "$RUN/$1.pid")"; sleep 0.3; fi; rm -f "$RUN/$1.pid"; }
 case "$cmd" in
   is-active) for u in "${units[@]}"; do if alive "${u%.service}"; then [ $q = 1 ] || echo active; else [ $q = 1 ] || echo inactive; exit 3; fi; done ;;
@@ -82,7 +82,8 @@ class InstallTest(unittest.TestCase):
             f.write("#!/bin/sh\ntail -n 20 %s/run/fatllm.log\n" % sb)
         os.chmod(os.path.join(sb, "bin", "journalctl"), 0o755)
         self.env = dict(os.environ, PATH=sb + "/bin:" + os.environ["PATH"], FATLLM_RAW="file://" + ROOT,
-                        NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost", TERM="dumb")
+                        NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost", TERM="dumb",
+                        FATLLM_LOCK=sb + "/lock")
         self.conf = os.path.join(sb, "etc/fatllm/fatllm.env")
 
     def tearDown(self):
@@ -124,6 +125,119 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.key_line(out), key)
         self.assertTrue(self.key_works(key))
 
+    def cli(self, *args, **kw):
+        p = subprocess.run([self.sb + "/usr/local/bin/fatllm"] + list(args), env=dict(
+            self.env, FATLLM_CONF=self.conf, FATLLM_APP=self.sb + "/opt/fatllm", FATLLM_RAW="file:///nowhere"),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, **kw)
+        return p.returncode, p.stdout.decode()
+
+    def settings(self):
+        with open(self.conf) as f:
+            return dict(ln.rstrip("\n").split("=", 1) for ln in f if "=" in ln and not ln.startswith("#"))
+
+    def test_a_version_that_does_not_start_is_undone(self):
+        rc, out = self.install("--port", str(free_port()))
+        self.assertEqual(rc, 0, out)
+        key, before = self.key_line(out), self.settings()
+        # the next version passes every check before it is installed, and then does not start
+        bad = os.path.join(self.sb, "bad")
+        shutil.copytree(ROOT, bad, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        path = os.path.join(bad, "server", "agent.py")
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:
+            f.write(re.sub(r'(?m)^VERSION = .*$', 'VERSION = "9.9.9"', text).replace(
+                "def hub_main():\n", "def hub_main():\n    sys.exit('a bug')\n"))
+        with open(self.installer) as f:
+            quick = f.read().replace("seq 1 30", "seq 1 4")
+        with open(self.installer, "w") as f:
+            f.write(quick)
+        self.env["FATLLM_RAW"] = "file://" + bad
+        rc, out = self.install()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Going back to version", out)
+        self.assertIn("a bug", out)                 # its last words
+        self.assertTrue(self.key_works(key))
+        self.assertEqual(self.settings(), before)
+        self.assertNotIn("9.9.9", self.cli("version")[1])
+        # and one that does not even run is refused before anything changes
+        with open(path, "w") as f:
+            f.write("raise SystemExit('broken')\n")
+        rc, out = self.install()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("does not run here", out)
+        self.assertTrue(self.key_works(key))
+
+    def test_port_in_the_firewall_follows_the_hub(self):
+        fake, rules = os.path.join(self.sb, "bin", "ufw"), os.path.join(self.sb, "ufw.rules")
+        with open(fake, "w") as f:
+            f.write("""#!/bin/bash
+touch %s
+case "$1" in status) echo "Status: active"; echo; cat %s ;;
+allow) echo "$2  ALLOW  Anywhere" >> %s ;; delete) sed -i "\\#^$3 #d" %s ;; esac
+""" % ((rules,) * 4))
+        os.chmod(fake, 0o755)
+        with open(rules, "w") as f:
+            f.write("22/tcp  ALLOW  Anywhere\n")
+        a, b = free_port(), free_port()
+        rc, out = self.install("--port", str(a))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Firewall (ufw): port %d open" % a, out)
+        rc, out = self.install("--port", str(b))
+        self.assertEqual(rc, 0, out)
+        with open(rules) as f:
+            self.assertEqual(f.read(), "22/tcp  ALLOW  Anywhere\n%d/tcp  ALLOW  Anywhere\n" % b)
+        self.assertEqual(self.settings()["FATLLM_OPEN_PORTS"], str(b))
+
+    def test_backup_and_restore(self):
+        rc, out = self.install("--port", str(free_port()))
+        self.assertEqual(rc, 0, out)
+        key = self.key_line(out)
+        saved = os.path.join(self.sb, "b.tar.gz")
+        rc, out = self.cli("backup", saved)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(oct(os.stat(saved).st_mode & 0o777), "0o600")
+        self.assertEqual(self.cli("rotate")[0], 0)
+        self.assertFalse(self.key_works(key))
+        os.makedirs(self.sb + "/root")
+        script = self.sb + "/usr/local/bin/fatllm"          # it saves the present state in /root first
+        with open(script) as f:
+            text = f.read()
+        with open(script, "w") as f:
+            f.write(text.replace("/root/fatllm-backup", self.sb + "/root/fatllm-backup"))
+        rc, out = self.cli("restore", saved, "-y")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(self.key_works(key))
+        self.assertEqual(len(os.listdir(self.sb + "/root")), 1)
+        with open(saved, "w") as f:
+            f.write("not a backup")
+        rc, out = self.cli("restore", saved, "-y")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("not a FATLLM backup", out)
+        self.assertTrue(self.key_works(key))
+
+    def test_doctor(self):
+        rc, out = self.install("--port", str(free_port()))
+        self.assertEqual(rc, 0, out)
+        rc, out = self.cli("doctor")
+        self.assertIn("CHECK-UP", out)
+        self.assertIn("answers on port", out)
+        self.assertRegex(out, r"certificate +valid for 36\d\d more days")
+        subprocess.run([self.sb + "/bin/systemctl", "stop", "fatllm"], env=self.env)      # it crashed
+        rc, out = self.cli("doctor")
+        self.assertIn("had stopped; started again", out)
+
+    def test_options(self):
+        rc, out = self.install("--help")
+        self.assertEqual(rc, 0)
+        self.assertIn("--no-name", out)
+        self.assertNotIn("set -euo", out)
+        for args, why in ((["--port"], "needs a value"), (["--port", "70000"], "1-65535"), (["--ip", "x"], "IPv4"),
+                          (["--domain", "a b"], "needs a name"), (["--nonsense"], "unknown option")):
+            rc, out = self.install(*args)
+            self.assertNotEqual(rc, 0)
+            self.assertIn(why, out)
+
     def hamrah_caddy(self, validate_rc=0):
         """An existing Caddy laid out like Hamrah's: its Caddyfile imports a folder of site files."""
         cdir = os.path.join(self.sb, "etc", "caddy")
@@ -147,6 +261,7 @@ class InstallTest(unittest.TestCase):
         self.assertTrue(text.startswith("# FATLLM: written by install.sh"))
         self.assertIn("fat.127-0-0-1.sslip.io {", text)
         self.assertIn("reverse_proxy https://127.0.0.1:%d {" % port, text)
+        self.assertEqual(self.settings()["FATLLM_OPEN_PORTS"], "%d,443" % port)
         with open(self.conf) as f:
             self.assertIn("FATLLM_NAME_URL=https://fat.127-0-0-1.sslip.io", f.read())
         self.assertRegex(out, r"FATLLM key: https://fat\.127-0-0-1\.sslip\.io/fat_")   # the agent key is by name

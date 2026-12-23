@@ -83,12 +83,19 @@ pkg_install() {  # install a package with whatever package manager is present
 
 run_installer() {  # the latest install.sh with these options (keeps keys, port and servers)
   local tmp; tmp="$(mktemp -d)"
-  if [ -n "${FATLLM_LOCAL_SRC:-}" ]; then cp "$FATLLM_LOCAL_SRC/install.sh" "$tmp/install.sh"; set -- --local "$@"
-  else curl -fsSL --retry 3 "$RAW/install.sh" -o "$tmp/install.sh" || { rm -rf "$tmp"; die "download failed: $RAW/install.sh"; }; fi
+  if [ -n "${FATLLM_LOCAL_SRC:-}" ]; then bash "$FATLLM_LOCAL_SRC/install.sh" --local "$@"; return; fi
+  curl -fsSL --retry 3 --connect-timeout 15 "$RAW/install.sh" -o "$tmp/install.sh" 2>/dev/null \
+    || { [ -z "${FATLLM_RAW:-}" ] && curl -fsSL --retry 2 --connect-timeout 15 \
+      "https://cdn.jsdelivr.net/gh/SaeedCrazy/FATLLM-FULL-ACCESS-TO-LLM-@main/install.sh" -o "$tmp/install.sh" 2>/dev/null; } \
+    || { rm -rf "$tmp"; die "download failed: $RAW/install.sh (does this server reach github.com?)"; }
+  bash -n "$tmp/install.sh" 2>/dev/null || { rm -rf "$tmp"; die "the download was cut; try again"; }
   bash "$tmp/install.sh" "$@" || { rm -rf "$tmp"; exit 1; }
   rm -rf "$tmp"
 }
 
+main_key() {  # the name of the first key ("main", unless the owner removed it)
+  adm keys | jq_py 'n = [k["name"] for k in d]; print("main" if "main" in n else n[0])' 2>/dev/null || echo main
+}
 # expiry of one key, as words
 key_expiry() {  # name -> "never" / "2026-11-20 10:00" / "EXPIRED"
   adm keys | jq_py '
@@ -107,7 +114,9 @@ for s in d["servers"]:
         st, det = "hub", s.get("os") or ""
     elif s.get("online"):
         st, det = "online", s.get("os") or ""
-        if s.get("version") and s.get("version") != d["servers"][0].get("version"):
+        if s.get("note"):
+            det = s["note"]
+        elif s.get("version") and s.get("version") != d["servers"][0].get("version"):
             det = "old version %s, run: fatllm update" % s["version"]
     elif s.get("joining"):
         st, det = "joining", "waiting for the join line"
@@ -116,6 +125,8 @@ for s in d["servers"]:
         if s.get("last_seen"):
             x = int(time.time() - s["last_seen"])
             det = "last seen %s ago" % ("%dm" % (x // 60) if x < 7200 else "%dh" % (x // 3600) if x < 172800 else "%dd" % (x // 86400))
+        if s.get("update_waiting"):
+            det += ", update waiting"
     print("\x1f".join((s["name"], st, det)))'
 }
 
@@ -145,7 +156,7 @@ name_answers() {  # 0 when the by-name address answers over a publicly trusted c
 show_key() {  # [key name]
   local name="${1:-}" url exp nurl
   url="$(adm show ${name:+"$name"})" || exit 1
-  exp="$(key_expiry "${name:-main}")"
+  exp="$(key_expiry "${name:-$(main_key)}")"
   nurl="${FATLLM_NAME_URL:+$FATLLM_NAME_URL/${url##*/}}"
   ui_head "KEY" "${name:+"$name · "}give the whole line to your AI"
   if [ -n "$nurl" ]; then
@@ -196,7 +207,7 @@ last_action() {
 }
 
 show_status() {
-  local bad=0 u n_keys
+  local bad=0 u n_keys mk
   ui_head "STATUS" "hub \"${FATLLM_NAME:-main}\" $S_DOT_SEP $(hostname 2>/dev/null || echo server)"
   echo
   for u in $(units); do
@@ -223,13 +234,105 @@ show_status() {
   ui_kv "address" "${FATLLM_PUBLIC_URL:-?}"
   ui_kv "by name" "${FATLLM_NAME_URL:-off (fatllm name on)}"
   ui_kv "cert" "$(mode_label)"
-  ui_kv "keys" "$n_keys $S_DOT_SEP main: $(key_expiry main)"
+  mk="$(main_key)"
+  ui_kv "keys" "$n_keys $S_DOT_SEP $mk: $(key_expiry "$mk")"
   ui_kv "last" "$(last_action)"
   ui_rule
-  note "Not reachable? Open TCP port ${FATLLM_PORT:-?} in"
-  note "your provider's firewall panel."
+  note "Something wrong? Check and repair: fatllm doctor"
+  note "Not reachable from outside? Open TCP port"
+  note "${FATLLM_PORT:-?} in your provider's firewall panel."
   [ "$bad" = 0 ] || note "details: journalctl -u fatllm -n 50"
   echo
+}
+
+# ------------------------------------------------------------------ check-up (hub and node)
+wrap_dot() {  # good|warn|bad "label" "a text of any length"
+  local w=$(( UI_COLS - 6 )) line first=1
+  if [ $(( ${#2} + ${#3} + 6 )) -le "$UI_COLS" ]; then ui_dot "$1" "$2" "$3"; return; fi
+  ui_dot "$1" "$2" ""
+  while IFS= read -r line; do printf '    %s%s%s\n' "$D" "$line" "$R"; first=0; done \
+    < <(printf '%s\n' "$3" | fold -s -w "$w")
+  : "$first"
+}
+doctor() {
+  local st what det bad=0 warnings=0 out rc=0
+  ui_head "CHECK-UP" "\"${FATLLM_NAME:-main}\" $S_DOT_SEP version $(installed_version)"
+  echo
+  if ! systemctl is-enabled --quiet fatllm 2>/dev/null && ! agent_up; then
+    ui_dot off "service" "turned off (fatllm on)"
+  elif ! agent_up; then
+    systemctl restart fatllm >/dev/null 2>&1 || true
+    ui_wait "The service had stopped; starting it" 3; ui_spin_end
+    if agent_up; then ui_dot warn "service" "had stopped; started again"
+    else ui_dot bad "service" "does not start: journalctl -u fatllm -n 30"; bad=1; fi
+  fi
+  [ "$UI_TTY" = 0 ] || printf '  %schecking (up to a minute)%s' "$D" "$R"
+  out="$(adm doctor)" || rc=$?
+  [ "$UI_TTY" = 0 ] || printf '\r\033[K'
+  while IFS=$US read -r st what det; do
+    [ -n "$st" ] || continue
+    [ "$st" != bad ] || bad=1
+    [ "$st" != warn ] || warnings=$(( warnings + 1 ))
+    wrap_dot "$st" "$what" "$det"
+  done <<<"$out"
+  echo
+  if [ "$bad" = 1 ]; then warn "Something needs fixing (red lines above)."
+  elif [ "$rc" != 0 ] && [ -z "$out" ]; then warn "The check itself failed."; bad=1
+  elif [ "$warnings" != 0 ]; then ok "It works; see the yellow lines."
+  else ok "Everything is fine."; fi
+  if ! is_node; then note "Still not reachable from outside? Open TCP"; note "port ${FATLLM_PORT:-?} in your provider's firewall panel."; fi
+  echo
+  return "$bad"
+}
+installed_version() { sed -n 's/^VERSION = "\(.*\)"/\1/p' "$APP/agent.py" 2>/dev/null | head -n 1; }
+
+# ------------------------------------------------------------------ backup / restore (hub)
+backup() {  # [FILE]: keys, connected servers, settings and the certificate
+  local file="${1:-/root/fatllm-backup-$(date +%Y%m%d-%H%M%S).tar.gz}" t
+  t="$(mktemp -d)"
+  mkdir -p "$t/fatllm-backup"
+  cp -p "$CONF" "${FATLLM_KEYS:-/etc/fatllm/keys.json}" "$t/fatllm-backup/"
+  [ ! -d "${FATLLM_STATE_DIR:-/var/lib/fatllm}/tls" ] || cp -Rp "${FATLLM_STATE_DIR:-/var/lib/fatllm}/tls" "$t/fatllm-backup/"
+  installed_version > "$t/fatllm-backup/version"
+  if ! ( umask 077; tar -czf "$file" -C "$t" fatllm-backup ); then rm -rf "${t:?}"; die "could not write $file"; fi
+  rm -rf "${t:?}"
+  chmod 600 "$file"
+  ok "Saved: $file"
+  note "It holds your keys: keep it as safe as a"
+  note "password. Bring it back with:"
+  note "  fatllm restore FILE"
+}
+restore() {  # FILE [-y]
+  local file="${1:-}" t src state="${FATLLM_STATE_DIR:-/var/lib/fatllm}" keys="${FATLLM_KEYS:-/etc/fatllm/keys.json}" was
+  [ -n "$file" ] || die "usage: fatllm restore FILE"
+  [ -f "$file" ] || die "no such file: $file"
+  t="$(mktemp -d)"
+  tar -xzf "$file" -C "$t" 2>/dev/null || { rm -rf "${t:?}"; die "$file is not a FATLLM backup"; }
+  src="$t/fatllm-backup"
+  "$PY" -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["keys"] and all(len(k["token"]) > 30 for k in d["keys"])' \
+    "$src/keys.json" 2>/dev/null || { rm -rf "${t:?}"; die "$file is not a FATLLM backup"; }
+  if [ "${2:-}" != -y ] && ! yes_no "Replace the keys and servers here with the backup's?"; then
+    rm -rf "${t:?}"; note "Nothing changed."; return 0
+  fi
+  backup >/dev/null        # the present state, in case this was a mistake
+  was="$(sed -n 's/^FATLLM_HOST=//p' "$src/fatllm.env" 2>/dev/null || true)"
+  install -m 0600 "$src/keys.json" "$keys"
+  rm -f "$keys.bak"
+  if [ "$was" = "${FATLLM_HOST:-}" ] && [ -s "$src/tls/cert.pem" ] && [ -s "$src/tls/key.pem" ]; then
+    mkdir -p "$state/tls"; chmod 700 "$state/tls"
+    install -m 0600 "$src/tls/cert.pem" "$state/tls/cert.pem"
+    install -m 0600 "$src/tls/key.pem" "$state/tls/key.pem"
+  fi
+  rm -rf "${t:?}"
+  systemctl restart fatllm >/dev/null 2>&1 || true
+  for _ in $(seq 1 20); do api GET /info >/dev/null 2>&1 && break; ui_wait "Starting" 1; done
+  ui_spin_end
+  ok "Restored. The keys from the backup work now."
+  if [ "$was" != "${FATLLM_HOST:-}" ]; then
+    warn "The backup is from ${was:-another address}; this is ${FATLLM_HOST:-?}."
+    note "Connect the other servers again:"
+    note "  fatllm add-server NAME"
+  fi
 }
 
 show_log() {  # [N] [server]
@@ -282,7 +385,7 @@ add_server() {  # NAME [--no-wait] [--host IP] [--user root] [--port 22] [--iden
       --no-wait) nowait=1; shift ;;
       --host) [ -n "${2:-}" ] || die "--host needs an IP or hostname"; host="$2"; shift 2 ;;
       --user) [ -n "${2:-}" ] || die "--user needs a value"; user="$2"; shift 2 ;;
-      --port) [ -n "${2:-}" ] || die "--port needs a value"; sshport="$2"; shift 2 ;;
+      --port) [[ "${2:-}" =~ ^[0-9]+$ ]] || die "--port needs a number"; sshport="$2"; shift 2 ;;
       --identity | -i) [ -n "${2:-}" ] || die "--identity needs a key file"; ident="$2"; shift 2 ;;
       --for) [ -n "${2:-}" ] || die "--for needs a duration (e.g. 7d)"; dur="$2"; shift 2 ;;
       -*) die "unknown option: $1" ;;
@@ -291,6 +394,8 @@ add_server() {  # NAME [--no-wait] [--host IP] [--user root] [--port 22] [--iden
   done
   [ -n "$name" ] || die "usage: fatllm add-server NAME [--host IP --user root]"
   valid_name "$name" || die "a name uses letters, digits, - and _ (e.g. iran, de-1)"
+  [ -z "$host" ] || [[ "$host" =~ ^[A-Za-z0-9][A-Za-z0-9.:-]*$ ]] || die "--host needs an IP or a hostname"
+  [[ "$user" =~ ^[A-Za-z_][A-Za-z0-9._-]*$ ]] || die "--user needs a user name"
   [ "$name" != "${FATLLM_NAME:-main}" ] || die "'$name' is this hub's own name; pick another"
   agent_up || die "FATLLM is off here. Turn it on first: fatllm on"
   local body cmd out
@@ -328,33 +433,46 @@ add_server() {  # NAME [--no-wait] [--host IP] [--user root] [--port 22] [--iden
 add_server_ssh() {  # name host user port identity cmd
   local name="$1" host="$2" user="$3" port="$4" ident="$5" cmd="$6"
   local sshopts=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o NumberOfPasswordPrompts=1 -p "$port")
+  command -v ssh >/dev/null 2>&1 || pkg_install openssh-client >/dev/null 2>&1 || pkg_install openssh-clients >/dev/null 2>&1 || true
+  command -v ssh >/dev/null 2>&1 || die "the 'ssh' command is missing on this hub"
   ui_head "AUTO CONNECT" "$name"
-  note "Logging in to $user@$host:$port and installing FATLLM there."
+  note "Logging in to $user@$host:$port"
+  note "and installing FATLLM there."
   echo
   local out rc=0
   if [ -n "$ident" ]; then
     [ -f "$ident" ] || die "no such key file: $ident"
     say "Connecting with the SSH key $ident"
-    out="$(ssh -i "$ident" "${sshopts[@]}" "$user@$host" "$cmd" 2>&1)" || rc=$?
+    # not root there: the join line needs sudo without a password (usual on cloud servers with keys)
+    [ "$user" = root ] || cmd="sudo -n bash -c $(printf '%q' "$cmd")"
+    out="$(ssh -o BatchMode=yes -i "$ident" "${sshopts[@]}" "$user@$host" "$cmd" </dev/null 2>&1)" || rc=$?
   else
-    command -v ssh >/dev/null 2>&1 || die "the 'ssh' command is missing on this hub"
     if ! command -v sshpass >/dev/null 2>&1; then
       say "Installing sshpass (for password login)"
       pkg_install sshpass >/dev/null 2>&1 || true
     fi
     command -v sshpass >/dev/null 2>&1 \
       || die "password login needs sshpass (install it, or use --identity <keyfile>)"
-    printf '  %sroot password for %s:%s ' "$D" "$host" "$R" >&2
+    printf '  %sPassword of %s on %s:%s ' "$D" "$user" "$host" "$R" >&2
     local pw; IFS= read -rs pw </dev/tty || die "no password given"
     printf '\n' >&2
     [ -n "$pw" ] || die "empty password"
     # SSHPASS is read by sshpass -e; it stays in this one process and is cleared right after.
-    out="$(SSHPASS="$pw" sshpass -e ssh "${sshopts[@]}" "$user@$host" "$cmd" 2>&1)" || rc=$?
+    if [ "$user" = root ]; then
+      out="$(SSHPASS="$pw" sshpass -e ssh "${sshopts[@]}" "$user@$host" "$cmd" </dev/null 2>&1)" || rc=$?
+    else    # sudo asks for the same password: it gets it on stdin, never on a command line
+      cmd="sudo -S -p '' bash -c $(printf '%q' "$cmd")"
+      out="$(printf '%s\n' "$pw" | SSHPASS="$pw" sshpass -e ssh "${sshopts[@]}" "$user@$host" "$cmd" 2>&1)" || rc=$?
+    fi
     pw=""; unset pw
   fi
   if [ "$rc" != 0 ] && ! printf '%s' "$out" | grep -q 'Connected to the hub'; then
     printf '%s\n' "$out" | sed 's/^/    /' | tail -n 6 >&2
-    die "could not log in to $host (ssh exit $rc). Check the IP, user, port and password, or use --identity."
+    case "$rc" in
+      5) die "wrong password for $user@$host" ;;
+      255) die "could not log in to $host port $port. Check the IP, port, user and password or key; or paste the line there yourself: fatllm add-server $name" ;;
+      *) die "logged in, but the installation there failed (exit $rc; see above)" ;;
+    esac
   fi
   ok "Installed on $host."
   echo
@@ -423,11 +541,13 @@ node_status() {
   ui_rule
   ui_kv "hub" "${FATLLM_HUB:-?}"
   ui_kv "name" "${FATLLM_NAME:-?}"
-  if [ -n "${FATLLM_HUB_CA:-}" ]; then ui_kv "tls name" "${FATLLM_HUB_SNI:-none} (tries others itself)"; fi
+  if [ -n "${FATLLM_HUB_CA:-}" ]; then ui_kv "tls name" "${FATLLM_HUB_SNI:-none}"; fi
+  if [ -n "${FATLLM_HUB_ALT:-}" ]; then ui_kv "2nd way" "${FATLLM_HUB_ALT#https://}"; fi
   if [ -n "${FATLLM_PROXY:-}" ]; then ui_kv "proxy" "$FATLLM_PROXY"; fi
   ui_rule
   note "It dials out to the hub: no open port"
   note "needed. Key and panel live on the hub."
+  note "Not connected? Test every way: fatllm doctor"
   echo
 }
 
@@ -448,12 +568,17 @@ uninstall_local() {
     [ -f "$f" ] && grep -q '^# FATLLM: written by install.sh' "$f" || continue
     rm -f "$f"; systemctl reload caddy >/dev/null 2>&1 || true
   done
+  adm close-ports >/dev/null 2>&1 || true
+  if [ -f /etc/caddy/Caddyfile ] && grep -q '^import /etc/caddy/fatllm.d/' /etc/caddy/Caddyfile; then
+    sed -i '/^# FATLLM: written by install.sh (fatllm name)$/d; /^import \/etc\/caddy\/fatllm.d\//d' /etc/caddy/Caddyfile
+    systemctl reload caddy >/dev/null 2>&1 || true
+  fi
   systemctl disable --now fatllm fatllm-caddy fatllm-name >/dev/null 2>&1 || true
   rm -f /etc/systemd/system/fatllm.service /etc/systemd/system/fatllm-caddy.service \
     /etc/systemd/system/fatllm-name.service
   systemctl daemon-reload
   rm -rf /opt/fatllm /etc/fatllm /var/lib/fatllm /var/log/fatllm
-  rm -f /usr/local/bin/fatllm
+  rm -f /usr/local/bin/fatllm /usr/local/bin/fatllm.old
   ok "FATLLM removed from this server."
 }
 
@@ -496,14 +621,14 @@ hub_menu() {
       done < <(servers_tsv 2>/dev/null || true)
     else st="${RD}${S_DOT:-*} off${R}"; fi
     printf '  %s  %s%s%s  %s:%s %s %s%s\n' "$st" "$B" "${FATLLM_NAME:-main}" "$R" "$D" "${FATLLM_PORT:-?}" "$S_DOT_SEP" "$(mode_label)" "$R"
-    kexp="$(key_expiry main)"; case "$kexp" in never) kexp="no expiry" ;; EXPIRED | "?") ;; *) kexp="until ${kexp#????-}" ;; esac
+    kexp="$(key_expiry "$(main_key)")"; case "$kexp" in never) kexp="no expiry" ;; EXPIRED | "?") ;; *) kexp="until ${kexp#????-}" ;; esac
     printf '  %sservers%s %s/%s online  %skey%s %s\n' "$D" "$R" "$online" "$total" "$D" "$R" "$kexp"
     ui_rule
     echo
     if agent_up; then onoff="Turn access OFF"; else onoff="Turn access ON"; fi
     menu_items "1|Show key + panel" "2|Servers" "3|Connect a server" "4|Status & test" "5|Activity log" \
       "6|$onoff" "7|New key (rotate)" "8|Key expiry" "9|Extra keys" "10|Port & certificate" \
-      "11|Update everything" "0|Exit"
+      "11|Update everything" "12|Check & repair" "13|Backup" "0|Exit"
     ch="$(ask "  ${B}Choose a number:${R} ")"
     case "$ch" in
       1) sub key; pause ;;
@@ -559,10 +684,12 @@ hub_menu() {
                else warn "Not a number."; fi ;;
             2) sub mode direct ;;
             3) d="$(ask "  Your domain (Enter = <ip>.sslip.io): ")"; sub mode cert ${d:+--domain "$d"} ;;
-            4) sub name on ;;
+            4) d="$(ask "  Your own domain (Enter = <ip>.sslip.io): ")"; sub name on ${d:+"$d"} ;;
           esac
           pause ;;
       11) sub update; pause ;;
+      12) sub doctor; pause ;;
+      13) sub backup; pause ;;
       0 | q | Q | exit) clear_screen; exit 0 ;;
       *) ;;
     esac
@@ -583,13 +710,14 @@ node_menu() {
     ui_rule
     echo
     if agent_up; then onoff="Turn access OFF"; else onoff="Turn access ON"; fi
-    menu_items "1|Status" "2|Activity log" "3|$onoff" "4|Leave the hub" "0|Exit"
+    menu_items "1|Status" "2|Activity log" "3|$onoff" "4|Check & repair" "5|Leave the hub" "0|Exit"
     ch="$(ask "  ${B}Choose a number:${R} ")"
     case "$ch" in
       1) sub status; pause ;;
       2) sub log 30; pause ;;
       3) if agent_up; then sub off; else sub on; fi; pause ;;
-      4) sub leave; pause ;;
+      4) sub doctor; pause ;;
+      5) sub leave; pause; [ -f "$CONF" ] || exit 0 ;;
       0 | q | Q | exit) clear_screen; exit 0 ;;
       *) ;;
     esac
@@ -601,6 +729,7 @@ usage() {
   if [ -f "$CONF" ] && grep -q '^FATLLM_ROLE=node' "$CONF" 2>/dev/null; then
     ui_cmd "fatllm" "menu"
     ui_cmd "fatllm status" "connected to the hub?"
+    ui_cmd "fatllm doctor" "find + fix problems"
     ui_cmd "fatllm log [N]" "what the AI did here"
     ui_cmd "fatllm off / on" "cut / restore access"
     ui_cmd "fatllm leave" "remove FATLLM here"
@@ -610,6 +739,7 @@ usage() {
   ui_cmd "fatllm" "menu, every option"
   ui_cmd "fatllm key" "key + web panel link"
   ui_cmd "fatllm status" "running? servers?"
+  ui_cmd "fatllm doctor" "find + fix problems"
   ui_cmd "fatllm log [N]" "what the AI did"
   ui_head "SERVERS"
   ui_cmd "fatllm add-server N" "paste a line, or:"
@@ -626,6 +756,8 @@ usage() {
   ui_cmd "fatllm mode M" "direct or cert"
   ui_cmd "fatllm name on|off" "by name, for cloud AI"
   ui_cmd "fatllm update" "update hub + servers"
+  ui_cmd "fatllm backup" "keys, servers, cert"
+  ui_cmd "fatllm restore FILE" "bring a backup back"
   ui_cmd "fatllm uninstall" "remove everything"
   echo
 }
@@ -644,6 +776,7 @@ load
 if is_node; then
   case "${cmd:-status}" in
     menu) node_menu ;;
+    doctor | check | fix) doctor ;;
     status | key | show | test | servers) node_status
       [ "$cmd" = key ] && note "Run 'fatllm key' on the hub (${FATLLM_HUB:-?})." ;;
     log | logs) show_log "${1:-40}" ;;
@@ -663,9 +796,12 @@ case "${cmd:-key}" in
   menu) hub_menu ;;
   key | show) show_key "${1:-}" ;;
   status) show_status ;;
+  doctor | check | fix) doctor ;;
+  backup) backup "${1:-}" ;;
+  restore) restore "$@" ;;
   log | logs)
     n=40 on=""
-    while [ $# -gt 0 ]; do case "$1" in --on) on="${2:-}"; shift 2 ;; *) n="$1"; shift ;; esac; done
+    while [ $# -gt 0 ]; do case "$1" in --on) [ -n "${2:-}" ] || die "--on needs a server name"; on="$2"; shift 2 ;; *) n="$1"; shift ;; esac; done
     show_log "$n" "$on" ;;
   servers | server)
     case "${1:-list}" in
@@ -729,13 +865,13 @@ case "${cmd:-key}" in
     esac ;;
   name)
     case "${1:-status}" in
-      on) run_installer --name ;;
+      on) if [ -n "${2:-}" ]; then run_installer --name-host "$2"; else run_installer --name; fi ;;
       off) run_installer --no-name ;;
       status)
         if [ -z "${FATLLM_NAME_URL:-}" ]; then note "No by-name address. Turn it on: fatllm name on"
         elif name_answers; then ok "By name: $FATLLM_NAME_URL (public certificate)"
         else warn "By name: $FATLLM_NAME_URL is not answering yet"; fi ;;
-      *) die "usage: fatllm name [on | off | status]" ;;
+      *) die "usage: fatllm name [on [YOUR.DOMAIN] | off | status]" ;;
     esac ;;
   update)
     run_installer "$@" ;;

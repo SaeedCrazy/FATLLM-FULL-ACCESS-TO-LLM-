@@ -24,6 +24,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AGENT = os.path.join(ROOT, "server", "agent.py")
 SRV = os.path.join(ROOT, "srv")
 TOKEN = "fat_" + "t" * 43
+with open(AGENT, encoding="utf-8") as _f:
+    VERSION = re.search(r'^VERSION = "([^"]+)"', _f.read(), re.M).group(1)
 
 
 def free_port():
@@ -38,7 +40,7 @@ def make_cert(tmp, cn="127.0.0.1"):
     crt, key, cfg = (os.path.join(tmp, n) for n in ("cert.pem", "key.pem", "o.cnf"))
     with open(cfg, "w") as f:
         f.write("[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n[dn]\nCN=%s\n"
-                "[v3]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n" % cn)
+                "[v3]\nsubjectAltName=DNS:localhost,IP:127.0.0.1%s\n" % (cn, "" if cn[0].isdigit() else ",DNS:" + cn))
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", crt,
                     "-days", "30", "-config", cfg], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return crt, key
@@ -623,16 +625,16 @@ class NodeTest(unittest.TestCase):
         node = [s for s in r["servers"] if s["name"] == "iran"][0]
         self.assertTrue(node["online"])
         self.assertFalse(node["joining"])        # the join token is used up on first contact
-        self.assertEqual(node["version"], "2.0.0")
+        self.assertEqual(node["version"], VERSION)
         with open(os.path.join(self.tmp, "node-state", "node.json")) as f:
             st = json.load(f)
         self.assertTrue(st["connected"])
-        self.assertEqual(st["via"], "TLS name www.example.com")     # pinned cert, cover name
+        self.assertIn("TLS name www.example.com", st["via"])        # pinned cert, cover name
 
     def test_b_join_line_tries_cover_names(self):
         code, r = self.c.json("/admin/servers", {"name": "linetest"})
         line = r["command"]
-        self.assertTrue(line.startswith("for h in www.speedtest.net www.digikala.com"), line)
+        self.assertIn("; for h in www.speedtest.net www.digikala.com", line)
         self.assertIn("127.0.0.1; do", line)                       # the bare address is the last try
         home = tempfile.mkdtemp()
         try:
@@ -881,7 +883,7 @@ class LinkTest(unittest.TestCase):
             agent = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(agent)
             link = agent.HubLink()
-            self.assertEqual(link.names, ["blocked.example", "ok.example", "other.example", ""])
+            self.assertEqual([r.sni for r in link.routes], ["blocked.example", "ok.example", "other.example", ""])
             for _ in range(2):                   # two failures with the blocked name...
                 with self.assertRaises(Exception):
                     link.post("/node/poll", {}, 5)
