@@ -9,7 +9,10 @@ if [ -z "${FATLLM_KEY:-}" ] && [ ! -s "$HOME/.fatllm-key" ]; then
   echo "FATLLM: no server key yet. When the user pastes one (a line with https://.../fat_...), run: ./srv key '<that line>'"
   exit 0
 fi
-if out="$("$DIR/srv" servers 2>&1)"; then
+# this hook has 60 seconds: an unreachable hub must still end with the hint below
+export SRV_TRIES=1 SRV_CONNECT=8
+limit=(); if command -v timeout >/dev/null 2>&1; then limit=(timeout "${FATLLM_HOOK_SECONDS:-45}"); fi
+if out="$(${limit[@]+"${limit[@]}"} "$DIR/srv" servers 2>&1)"; then
   echo "FATLLM: connected to the owner's hub. Run commands with ./srv (hub) or ./srv --on NAME (another"
   echo "server); see CLAUDE.md. Servers:"
   printf '%s\n' "$out" | head -30

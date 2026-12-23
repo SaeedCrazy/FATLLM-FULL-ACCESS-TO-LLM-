@@ -613,7 +613,12 @@ function until(t) {
 }
 const when = (t) => new Date(t).toLocaleString("fa-IR", { dateStyle: "medium", timeStyle: "short" });
 const stripAnsi = (s) => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\x1b\][^\x07]*\x07/g, "");
-const enc = encodeURIComponent;
+/* a file name that is not UTF-8 arrives with its odd bytes as U+DC80..DCFF: they go back as those bytes */
+const enc = (s) => String(s).replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[^\uD800-\uDFFF]+|[\uD800-\uDFFF]/g, (m) => {
+  const c = m.charCodeAt(0);
+  if (m.length === 1 && c >= 0xD800 && c <= 0xDFFF) return c >= 0xDC80 && c <= 0xDCFF ? "%" + (c - 0xDC00).toString(16) : "%EF%BF%BD";
+  return encodeURIComponent(m);
+});
 const NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/;
 function rid() { const a = new Uint8Array(8); crypto.getRandomValues(a); return [...a].map((x) => x.toString(16).padStart(2, "0")).join(""); }
 
@@ -794,13 +799,19 @@ async function loadServers() {
     }
     return false;
   }
-  if (CUR && !SERVERS.some((s) => s.name === CUR && !s.joining)) { CUR = ""; store.set("on", ""); }
+  if (CUR && !SERVERS.some((s) => s.name === CUR && !s.joining)) {      // removed: the panel goes back to the hub, and says so
+    gone = CUR; CUR = ""; store.set("on", ""); stats = null; filesLoaded = false;
+    toast("سرور «" + gone + "» دیگر وصل نیست؛ برگشتی روی «" + HUB + "»");
+    if (view === "home") loadStats();
+    if (view === "files") openPath(store.get("path:" + HUB, "/root"));
+  }
+  if (jobsWait) { jobsWait = false; resumeJobs(); }
   const sig = JSON.stringify([CUR, RO, SERVERS.map((s) => [s.name, stateOf(s), s.os, s.version, s.note, s.update_waiting])]);
   if (sig !== drawn) { drawn = sig; renderPicker(); renderServerGrid(); fillServerSelect(); }
   renderHero();
   return true;
 }
-let drawn = "";
+let drawn = "", gone = "", jobsWait = false;      // gone: a server that was selected when it was removed
 const hubVersion = () => (SERVERS.find((s) => s.self) || {}).version;
 const isOld = (s) => !s.self && s.online && s.version && hubVersion() && s.version !== hubVersion();
 function renderPicker() {
@@ -808,13 +819,17 @@ function renderPicker() {
   $("#srvpick-name").textContent = s.name;
   $("#srvpick-dot").className = "dot " + stateOf(s)[0];
   $("#srvpick").setAttribute("aria-label", "سرور فعلی: " + s.name + " (" + stateOf(s)[1] + ")، تغییر سرور");
-  $("#t-on").textContent = s.name + ":" + termDir(); $("#f-on").textContent = s.name;
-  $("#t-all-row").hidden = SERVERS.filter((x) => x.self || x.online).length < 2;
+  const up = SERVERS.filter((x) => x.self || x.online).length;
+  $("#t-all-row").hidden = up < 2;
+  if (up < 2) $("#t-all").checked = false;          // never a hidden tick that sends a command elsewhere
+  $("#t-on").textContent = $("#t-all").checked ? "همه‌ی " + fa(up) + " سرور آنلاین" : s.name + ":" + termDir();
+  $("#f-on").textContent = s.name;
 }
+$("#t-all").onchange = renderPicker;
 function selectServer(name) {
   const s = SERVERS.find((x) => x.name === name);
   if (!s || s.joining) return;
-  CUR = s.self ? "" : name; store.set("on", CUR);
+  CUR = s.self ? "" : name; store.set("on", CUR); gone = "";
   renderPicker(); renderServerGrid();
   filesLoaded = false; stats = null;
   if (view === "home") loadStats();
@@ -865,7 +880,8 @@ function serverSheet(s) {
     for (const [k, v] of rows) if (v) kv.append(h("dt", { text: k }), h("dd", { text: v }));
     box.append(kv);
     if (!s.self && !s.online && !s.joining) box.append(h("div", { class: "note warn small", text: "این سرور به هاب نمی‌رسد. خودش مدام از همه‌ی راه‌ها تلاش می‌کند؛ اگر طولانی شد، روی آن سرور «fatllm doctor» را بزن تا علتش را بگوید." + (s.update_waiting ? " نسخه‌ی تازه را هم وقتی برگردد می‌گیرد." : "") }));
-    if (s.note) box.append(h("div", { class: "note warn small ltr", text: s.note }));
+    const twin = TWIN[0].exec(s.note || "");
+    if (s.note) box.append(h("div", { class: "note warn small" + (twin ? "" : " ltr"), text: twin ? TWIN[1](twin) : s.note }));
     if (s.joining) box.append(h("div", { class: "note small", text: "دستور اتصال ساخته شده ولی هنوز روی آن سرور اجرا نشده" + (s.expires ? " (اعتبارش: " + until(s.expires * 1000) + ")." : ".") }));
     const acts = h("div", { class: "acts" });
     const cur = curServer();
@@ -1051,19 +1067,21 @@ function mini(iconName, value, label) {
   return h("div", { class: "card mini" }, h("div", { class: "ico", icon: iconName }), h("div", { class: "grow" }, h("b", { text: value }), h("span", { text: label })));
 }
 async function loadStats() {
-  const name = curServer() ? curServer().name : "";
+  const name = curServer() ? curServer().name : "", on = CUR;
   $("#h-name").textContent = name || "…";
   let s;
   try {
-    s = await apiJSON(withOn("/stats"));
+    s = await apiJSON(withOn("/stats", on));
+    if (on !== CUR) return;                         // another server was chosen meanwhile
     if (!s || typeof s !== "object") throw new Error("پاسخ نامعتبر از سرور");
   } catch (e) {
+    if (on !== CUR) return;
     dial($("#r-cpu"), null, "پردازنده", ""); dial($("#r-mem"), null, "حافظه", ""); dial($("#r-disk"), null, "دیسک", "");
     $("#minis").replaceChildren(h("div", { class: "note warn small", style: "grid-column:1/-1", text: e.message }));
     return;
   }
   stats = s;
-  if (isHub(CUR)) { setHub(s); renderHero(); }
+  if (isHub(on)) { setHub(s); renderHero(); }
   const load1 = s.load && s.load.length ? s.load[0] : null;
   dial($("#r-cpu"), load1 == null ? null : load1 / s.cpus * 100, "پردازنده", fa(s.cpus) + " هسته");
   const memUsed = s.mem_total && s.mem_available != null ? s.mem_total - s.mem_available : null;
@@ -1090,9 +1108,9 @@ for (const [icon, label, cmd, danger] of ACTIONS) {
   const b = h("button", { class: "action" + (danger ? " danger" : ""), icon });
   b.append(h("span", { text: label }));
   b.onclick = async () => {
-    const name = curServer() ? curServer().name : "";
+    const name = curServer() ? curServer().name : "", at = { on: isHub(CUR) ? "" : CUR, name };
     if (danger && !await confirmBox({ title: "ری‌استارت «" + name + "»؟", text: "سرور چند دقیقه در دسترس نیست و کارهای در حال اجرا قطع می‌شوند. بعد از بالا آمدن، خودش دوباره وصل می‌شود.", ok: "ری‌استارت", danger: true })) return;
-    go("term"); runCmd(cmd);
+    go("term"); runCmd(cmd, false, at);
   };
   $("#actions").append(b);
 }
@@ -1110,8 +1128,11 @@ btnLabel($("#t-run"), "play", "اجرا");
 btnLabel($("#t-stop"), "stop", "توقف");
 ico($("#t-clear"), "x"); ico($("#t-copy"), "copy");
 let busy = false, shown = 0;
-const running = new Map();          // job id -> {on, name, cmd}: what this panel waits for
-const keepRunning = () => store.set("running", [...running].map(([id, j]) => Object.assign({ id, t: Date.now() }, j)));
+const running = new Map();          // job id -> {on, name, cmd, t}: what this panel waits for
+// the same, not asked for right now: from before a reload, or the connection was gone for too long
+const unsure = new Map(store.get("running", []).filter((j) => Date.now() - j.t < 86400000).map((j) => [j.id, j]));
+const keepRunning = () => store.set("running", [...unsure, ...running].map(([id, j]) => Object.assign({}, j, { id })));
+const cut = (e) => /اتصال|آفلاین|دیر جواب|خطای 50[234]/.test(e.message);      // worth asking again
 const termDir = (name) => store.get("cwd:" + (name || (curServer() || {}).name || ""), "") || "~";
 function termAppend(node) {
   const dim = out.querySelector(":scope > .dim"); if (dim && out.children.length === 1) dim.remove();
@@ -1155,8 +1176,7 @@ async function steady(fn, say, tries = 8) {
   for (let i = 0; ; i++) {
     try { return await fn(); }
     catch (e) {
-      const transient = /اتصال|آفلاین|دیر جواب|خطای 50[234]/.test(e.message);
-      if (!transient || i >= tries) throw e;
+      if (!cut(e) || i >= tries) throw e;
       if (say && i === 1) say("… اتصال قطع شد؛ دوباره می‌پرسم");
       await sleep(delay); delay = Math.min(delay * 2, 15000);
     }
@@ -1170,7 +1190,8 @@ async function runOne(cmd, on, name, again) {
   const cwd = store.get("cwd:" + name, "");
   box.append(h("div", { class: "p" }, h("span", { class: "on", text: name + ":" + (cwd || "~") }), " # " + cmd), block);
   termAppend(box);
-  running.set(id, { on, name, cmd }); keepRunning();
+  const job = { on, name, cmd, t: again ? again.t : Date.now() };
+  unsure.delete(id); running.set(id, job); keepRunning();
   // each command is a shell of its own: "cd" alone is remembered here, for the next ones
   const cd = /^cd(\s+[^;&|<>]+)?$/.test(cmd);
   try {
@@ -1192,16 +1213,28 @@ async function runOne(cmd, on, name, again) {
   } catch (e) {
     if (cwd && /directory|cwd/i.test(e.message)) { store.set("cwd:" + name, ""); renderPicker(); }     // that folder is gone
     line("e1", "✗ " + (e.message || "اتصال قطع شد"));
+    if (cut(e)) { unsure.set(id, job); offerAgain(box, id); }       // it may well be running there: do not lose it
     return 2;
   } finally {
     running.delete(id); keepRunning();
   }
 }
-async function runCmd(cmd) {
+function offerAgain(box, id) {
+  const b = h("button", { class: "btn sm", style: "margin:6px 0" }); btnLabel(b, "refresh", "نتیجه را دوباره بپرس");
+  b.onclick = async () => {
+    const j = unsure.get(id);
+    if (!j || busy) { toast("صبر کن دستور فعلی تمام شود"); return; }
+    b.remove(); setRunning(true);
+    try { await runOne(j.cmd, j.on, j.name, { id, t: j.t }); } finally { setRunning(false); }
+  };
+  box.append(b); if (out.lastChild === box) out.scrollTop = out.scrollHeight;
+}
+// fleet: on every online server (only the terminal's own button asks for that); at: {on, name}, a server chosen before
+async function runCmd(cmd, fleet, at) {
   cmd = (cmd || "").trim();
-  if (!cmd || busy) return;
+  if (!cmd) return;
+  if (busy) { toast("صبر کن دستور فعلی تمام شود"); return; }
   if (cmd === "clear") { $("#t-clear").click(); return; }
-  const fleet = $("#t-all").checked;
   setRunning(true);
   pushHist(cmd);
   try {
@@ -1210,15 +1243,23 @@ async function runCmd(cmd) {
       if (!online.length) { termAppend(h("div", { class: "e1", text: "✗ هیچ سروری آنلاین نیست" })); return; }
       await Promise.all(online.map((x) => runOne(cmd, x.self ? "" : x.name, x.name)));
     } else {
-      const s = curServer();
-      await runOne(cmd, isHub(CUR) ? "" : CUR, s ? s.name : "");
+      const s = curServer(); at = at || { on: isHub(CUR) ? "" : CUR, name: s ? s.name : "" };
+      await runOne(cmd, at.on, at.name);
     }
   } finally {
     setRunning(false);
     if (view === "home") loadStats();
   }
 }
-$("#t-run").onclick = () => { const c = $("#t-cmd").value; $("#t-cmd").value = ""; histAt = -1; runCmd(c); };
+$("#t-run").onclick = async () => {
+  const box = $("#t-cmd"), fleet = $("#t-all").checked;
+  if (!box.value.trim() || busy) return;
+  if (gone && !fleet) {       // typed for a server that is not there any more
+    if (!await confirmBox({ title: "روی «" + HUB + "» اجرا شود؟", text: "سرور «" + gone + "» دیگر وصل نیست و پنل روی «" + HUB + "» است.", ok: "اجرا روی " + HUB })) return;
+    gone = "";
+  }
+  const c = box.value; box.value = ""; histAt = -1; runCmd(c, fleet);
+};
 let histAt = -1;
 $("#t-cmd").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $("#t-run").click(); return; }
@@ -1241,39 +1282,53 @@ $("#t-clear").onclick = () => {     // what still runs stays
 };
 // Commands that were running when the page was closed (phones close pages in the background).
 async function resumeJobs() {
-  const old = store.get("running", []).filter((j) => Date.now() - j.t < 86400000 && (!j.on || SERVERS.some((s) => s.name === j.on)));
-  store.set("running", []);
-  if (!old.length || RO) return;
+  if (!unsure.size || RO) return;
+  if (!SERVERS.length || busy) { jobsWait = true; return; }         // the hub did not answer yet: after its first answer
+  const ready = [];
+  for (const [id, j] of [...unsure]) {
+    const s = SERVERS.find((x) => x.name === (j.on || HUB));
+    if (!s) { unsure.delete(id); continue; }
+    if (s.self || s.online) { ready.push([id, j]); continue; }
+    const box = h("div", { class: "job" }, h("div", { class: "p" }, h("span", { class: "on", text: j.name + ":~" }), " # " + j.cmd),
+      h("div", { class: "dim", text: "این سرور آفلاین است؛ وقتی وصل شد نتیجه را بپرس." }));
+    termAppend(box); offerAgain(box, id);
+  }
+  keepRunning();
+  if (!ready.length) return;
   setRunning(true);
-  await Promise.all(old.map((j) => runOne(j.cmd, j.on, j.name, { id: j.id })));
+  await Promise.all(ready.map(([id, j]) => runOne(j.cmd, j.on, j.name, { id, t: j.t })));
   setRunning(false);
 }
 renderHist();
 
 /* ------------------------------------------------------------------ files */
-let filesLoaded = false, cwd = "/root";
+let filesLoaded = false, cwd = "/root", fon = "";      // fon: the server whose folder is on the screen
 ico($("#f-up"), "up"); ico($("#f-go"), "go");
 btnLabel($("#f-upload"), "upload", "آپلود"); btnLabel($("#f-new"), "newdir", "پوشه / فایل تازه"); ico($("#f-refresh"), "refresh");
-let entries = [];
+let entries = [], uploading = false;
+const here = () => isHub(CUR) ? "" : CUR;
+const filesReady = () => { const ok = filesLoaded && fon === here(); $("#f-new").disabled = !ok; $("#f-upload").disabled = !ok || uploading; };
 const joinPath = (d, n) => (d.endsWith("/") ? d : d + "/") + n;
 let openTurn = 0;
 async function openPath(path) {
   path = (path || "/").trim() || "/";
   const list = $("#f-list");
   list.replaceChildren(h("li", { class: "empty" }, h("span", { class: "spin" })));
-  const turn = ++openTurn; let r;
-  try { r = await api(withOn("/file?json=1&path=" + enc(path)), { headers: { Range: "bytes=0-" } }); }
-  catch (e) { list.replaceChildren(h("li", { class: "empty", text: e.message })); return; }
+  const turn = ++openTurn, on = here(); let r;
+  filesReady();
+  try { r = await api(withOn("/file?json=1&path=" + enc(path), on), { headers: { Range: "bytes=0-" } }); }
+  catch (e) { if (turn === openTurn) list.replaceChildren(h("li", { class: "empty", text: e.message })); return; }
   if (turn !== openTurn) { try { r.body && r.body.cancel(); } catch (e) { /* ignore */ } return; }     // another folder was tapped meanwhile
   const type = r.headers.get("content-type") || "";
   if (r.ok && !type.includes("json")) {  // a file: show its folder, then the file
     try { r.body && r.body.cancel(); } catch (e) { /* ignore */ }
     const dir = path.replace(/\/[^/]*$/, "") || "/";
-    await openPath(dir); viewFile(path, null); return;
+    await openPath(dir); if (on === fon) viewFile(on, path, null); return;
   }
   let d = null; try { d = await r.json(); } catch (e) { /* ignore */ }
+  if (turn !== openTurn) return;
   if (!r.ok) { list.replaceChildren(h("li", { class: "empty", text: faErr((d && d.error) || "این مسیر پیدا نشد", r.status) })); return; }
-  filesLoaded = true; cwd = d.path; store.set("path:" + (CUR || HUB), cwd); if (document.activeElement !== $("#f-path")) $("#f-path").value = cwd;
+  filesLoaded = true; cwd = d.path; fon = on; filesReady(); store.set("path:" + (on || HUB), cwd); if (document.activeElement !== $("#f-path")) $("#f-path").value = cwd;
   list.innerHTML = ""; entries = d.entries;
   if (!d.entries.length) list.append(h("li", { class: "empty" }, h("span", { icon: "folder" }), "این پوشه خالی است"));
   for (const e of d.entries) {
@@ -1284,8 +1339,8 @@ async function openPath(path) {
       h("div", { class: "grow" },
         h("div", { class: "t ltr", style: "text-align:right", text: e.name }),
         h("div", { class: "m" }, meta, h("span", { class: "ltr", text: e.mode }))),
-      h("button", { class: "more", icon: "dots", "aria-label": "کارهای " + e.name, onclick: (ev) => { ev.stopPropagation(); fileMenu(full, e); } }));
-    const act = () => e.dir ? openPath(full) : viewFile(full, e.size);
+      h("button", { class: "more", icon: "dots", "aria-label": "کارهای " + e.name, onclick: (ev) => { ev.stopPropagation(); fileMenu(on, full, e); } }));
+    const act = () => e.dir ? openPath(full) : viewFile(on, full, e.size);
     li.onclick = act; li.onkeydown = (ev) => { if (ev.target === li && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); act(); } };
     list.append(li);
   }
@@ -1297,9 +1352,9 @@ $("#f-up").onclick = () => openPath(cwd.replace(/\/[^/]+\/?$/, "") || "/");
 $("#f-refresh").onclick = () => openPath(cwd);
 $("#f-upload").onclick = () => $("#f-file").click();
 // A short command behind a button (rename, delete, ...): throws with its message when it fails.
-async function quick(cmd) {
-  let j = await post(withOn("/run"), { cmd, wait: 30, id: rid() });
-  while (j.done === false) j = await apiJSON(withOn("/job/" + j.job + "?json=1&wait=20&offset=" + j.next_offset));
+async function quick(on, cmd) {
+  let j = await post(withOn("/run", on), { cmd, wait: 30, id: rid() });
+  while (j.done === false) j = await apiJSON(withOn("/job/" + j.job + "?json=1&wait=20&offset=" + j.next_offset, on));
   if (j.exit_code !== 0) throw new Error(faErr(stripAnsi(j.output || "").trim().split("\n").pop() || "انجام نشد"));
   return j.output;
 }
@@ -1319,34 +1374,39 @@ function askName(title, value, ok, build) {      // one name in a sheet; build(n
     inp.addEventListener("keydown", (e) => { if (e.key === "Enter") go3.firstChild.click(); });
   });
 }
-$("#f-new").onclick = () => askName("پوشه یا فایل تازه", "", [
-  ["ساختن پوشه", async (n) => { await quick("mkdir -- " + sq(joinPath(cwd, n))); openPath(cwd); }, true],
-  ["ساختن فایل متنی", async (n) => {
-    const r = await api(withOn("/file?path=" + enc(joinPath(cwd, n))), { method: "PUT", body: "" });
-    if (!r.ok) throw new Error(await errText(r));
-    openPath(cwd); viewFile(joinPath(cwd, n), 0, true);
-  }]]);
+$("#f-new").onclick = () => {
+  const on = fon, dir = cwd;
+  askName("پوشه یا فایل تازه", "", [
+    ["ساختن پوشه", async (n) => { await quick(on, "mkdir -- " + sq(joinPath(dir, n))); reopen(on, dir); }, true],
+    ["ساختن فایل متنی", async (n) => {
+      const r = await api(withOn("/file?path=" + enc(joinPath(dir, n)), on), { method: "PUT", body: "" });
+      if (!r.ok) throw new Error(await errText(r));
+      reopen(on, dir); viewFile(on, joinPath(dir, n), 0, true);
+    }]]);
+};
+const reopen = (on, dir) => { if (view === "files" && on === here() && dir === cwd) openPath(dir); };     // show the change, if still there
 // The server's own folders: deleting one of these breaks the system.
 const SYSTEM = /^\/(bin|boot|dev|etc|home|lib\w*|media|mnt|opt|proc|root|run|sbin|srv|sys|tmp|usr|var)?(\/(bin|sbin|lib\w*|local|share|log|spool|systemd|ssh|\.ssh))?$/;
-function fileMenu(full, e) {
+function fileMenu(on, full, e) {
+  const dir = cwd;
   sheet((box, close) => {
     box.append(h("h3", { class: "ltr", style: "text-align:right;overflow-wrap:anywhere", text: e.name }), h("p", { class: "ltr small", style: "text-align:right;overflow-wrap:anywhere", text: full }));
     const menu = h("div", { class: "menu" });
     const add = (icon, label, fn, cls) => { const b = h("button", { class: "btn " + (cls || ""), onclick: () => { close(); fn(); } }); btnLabel(b, icon, label); menu.append(b); };
-    add(e.dir ? "folder" : "eye", e.dir ? "باز کردن" : "دیدن و ویرایش", () => e.dir ? openPath(full) : viewFile(full, e.size));
-    if (!e.dir) add("download", "دانلود", () => download(full));
+    add(e.dir ? "folder" : "eye", e.dir ? "باز کردن" : "دیدن و ویرایش", () => e.dir ? openPath(full) : viewFile(on, full, e.size));
+    if (!e.dir) add("download", "دانلود", () => download(on, full));
     add("copy", "کپی مسیر", () => copy(full, "مسیر"));
     if (!RO && !SYSTEM.test(full)) {
       add("edit", "تغییر اسم", () => askName("تغییر اسم", e.name, [["ذخیره", async (n) => {
         if (n === e.name) return;
-        const to = sq(joinPath(cwd, n));
-        await quick("if [ -e " + to + " ] || [ -L " + to + " ]; then echo 'already exists'; exit 1; fi; mv -T -- " + sq(full) + " " + to);
-        openPath(cwd);
+        const to = sq(joinPath(dir, n));
+        await quick(on, "if [ -e " + to + " ] || [ -L " + to + " ]; then echo 'already exists'; exit 1; fi; mv -T -- " + sq(full) + " " + to);
+        reopen(on, dir);
       }, true]]));
       add("trash", "حذف", async () => {
         if (!await confirmBox({ title: "حذف «" + e.name + "»؟", text: (e.dir && !e.link ? "پوشه با همه‌ی چیزهای داخلش پاک می‌شود. " : "") + "برگشت ندارد.", ok: "حذف", danger: true })) return;
-        try { await quick("rm -rf --one-file-system -- " + sq(full)); toast("حذف شد"); } catch (x) { toast(x.message); }
-        openPath(cwd);
+        try { await quick(on, "rm -rf --one-file-system -- " + sq(full)); toast("حذف شد"); } catch (x) { toast(x.message); }
+        reopen(on, dir);
       }, "danger");
     }
     box.append(menu);
@@ -1363,11 +1423,11 @@ function put(url, body, progress) {      // XMLHttpRequest: fetch cannot tell ho
   });
 }
 $("#f-file").onchange = async (ev) => {
-  const files = [...ev.target.files], dir = cwd, url = (n) => withOn("/file?path=" + enc(joinPath(dir, n))); ev.target.value = "";
+  const files = [...ev.target.files], dir = cwd, on = fon, url = (n) => withOn("/file?path=" + enc(joinPath(dir, n)), on); ev.target.value = "";
   const same = files.filter((f) => entries.some((e) => e.name === f.name));
   if (same.length && !await confirmBox({ title: "جایگزین شود؟", text: same.map((f) => f.name).join("، ") + " این‌جا هست.", ok: "جایگزین کن" })) return;
   const box = $("#f-prog"), bar = $(".bar i", box), failed = [];
-  box.hidden = false; $("#f-upload").disabled = true;
+  box.hidden = false; uploading = true; filesReady();
   for (const [i, f] of files.entries()) {
     const label = (p) => { $("span", box).textContent = (files.length > 1 ? fa(i + 1) + " از " + fa(files.length) + " · " : "") + f.name + " · " + fa(Math.round(p * 100)) + "٪"; bar.style.transform = "scaleX(" + p + ")"; };
     label(0);
@@ -1376,22 +1436,22 @@ $("#f-file").onchange = async (ev) => {
       catch (e) { if (n < 2 && /اتصال/.test(e.message)) { await sleep(2000); continue; } failed.push(f.name + ": " + e.message); break; }
     }
   }
-  box.hidden = true; $("#f-upload").disabled = false;
+  box.hidden = true; uploading = false; filesReady();
   toast(failed.length ? "آپلود نشد: " + failed[0] : files.length > 1 ? fa(files.length) + " فایل آپلود شد" : files[0].name + " آپلود شد");
-  if (view === "files" && cwd === dir) openPath(cwd);
+  reopen(on, dir);
 };
-function download(path) {
-  const a = h("a", { href: BASE + withOn("/file?download=1&path=" + enc(path)), download: path.split("/").pop() });
+function download(on, path) {
+  const a = h("a", { href: BASE + withOn("/file?download=1&path=" + enc(path), on), download: path.split("/").pop() });
   document.body.append(a); a.click(); a.remove();
 }
-function viewFile(path, size, editNow) {
-  const name = path.split("/").pop();
+function viewFile(on, path, size, editNow) {
+  const name = path.split("/").pop(), dir = cwd;
   sheet(async (box, close) => {
     const body = h("div", {}, h("div", { class: "empty" }, h("span", { class: "spin" })));
     const acts = h("div", { class: "acts" });
     box.append(h("h3", { class: "ltr", style: "text-align:right", text: name }),
       h("p", { class: "ltr small", style: "text-align:right", text: path }), body, acts);
-    const dl = h("button", { class: "btn", onclick: () => download(path) }); btnLabel(dl, "download", "دانلود");
+    const dl = h("button", { class: "btn", onclick: () => download(on, path) }); btnLabel(dl, "download", "دانلود");
     const cl = h("button", { class: "btn", text: "بستن", onclick: close });
     if (size != null && size > 2 * 1024 * 1024) {
       body.replaceChildren(h("div", { class: "note", text: "این فایل بزرگ است (" + bytes(size) + ")؛ برای دیدنش دانلودش کن." }));
@@ -1399,7 +1459,7 @@ function viewFile(path, size, editNow) {
     }
     let buf;
     try {
-      const r = await api(withOn("/file?path=" + enc(path)));
+      const r = await api(withOn("/file?path=" + enc(path), on));
       if (!r.ok) throw new Error(await errText(r));
       const len = Number(r.headers.get("content-length") || 0);   // guard even when size is unknown (typed path)
       if (len > 2 * 1024 * 1024) {
@@ -1430,9 +1490,9 @@ function viewFile(path, size, editNow) {
       ed.onclick = async () => {
         ed.disabled = true;
         try {
-          const r = await api(withOn("/file?path=" + enc(path)), { method: "PUT", body: crlf ? ta.value.replace(/\n/g, "\r\n") : ta.value });
+          const r = await api(withOn("/file?path=" + enc(path), on), { method: "PUT", body: crlf ? ta.value.replace(/\n/g, "\r\n") : ta.value });
           if (!r.ok) throw new Error(await errText(r));
-          toast("ذخیره شد"); close(); openPath(cwd);
+          toast("ذخیره شد"); close(); reopen(on, dir);
         } catch (e) { toast("ذخیره نشد: " + e.message); ed.disabled = false; }
       };
     };
@@ -1534,11 +1594,14 @@ function renderActivity() {
 const CHECK = { disk: "دیسک", "disk /": "دیسک سیستم", way: "راه اتصال", hub: "هاب", certificate: "گواهی", update: "به‌روزرسانی", firewall: "فایروال",
   address: "آدرس", "by name": "آدرس با اسم", keys: "کلیدها", version: "نسخه" };
 const n = (x) => fa(Number(x), { useGrouping: false });
+const TWIN = [/^another machine uses this server's name and key.*last from (\S+);/, (m) => "یک دستگاه دیگر (" + m[1] + ") با همین اسم و کلید وصل می‌شود، شاید کپی دیسک این سرور. کاری به آن داده نمی‌شود؛ با اسم تازه وصلش کن."];
 const CHECK_FA = [
+  TWIN,
   [/^only (\d+) MB free/, (m) => "فقط " + n(m[1]) + " مگابایت خالی است؛ دستورها و به‌روزرسانی خطا می‌دهند"],
   [/^(\d+) MB free$/, (m) => n(m[1]) + " مگابایت خالی"], [/^([\d.]+) GB free$/, (m) => fa(Number(m[1])) + " گیگ خالی"],
   [/^cannot write in/, () => "روی دیسک چیزی نوشته نمی‌شود"],
   [/^(\S+): port (\d+) was closed; opened it$/, (m) => "پورت " + n(m[2]) + " در " + m[1] + " بسته بود؛ بازش کردم"],
+  [/^(\S+): port (\d+) is open only as your/, (m) => "برای پورت " + n(m[2]) + " در " + m[1] + " خودت قانون گذاشته‌ای؛ دست نخورد"],
   [/^(\S+): port (\d+) (open|opened)$/, (m) => "پورت " + n(m[2]) + " در " + m[1] + " باز است"],
   [/^(\S+): port (\d+) /, (m) => "پورت " + n(m[2]) + " در " + m[1] + " بسته است"],
   [/^nothing on this server blocks/, () => "چیزی روی این سرور جلوی پورت را نگرفته"],

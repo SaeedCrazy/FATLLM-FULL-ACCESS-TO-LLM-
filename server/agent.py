@@ -36,6 +36,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import locale
 import os
 import platform
 import re
@@ -54,7 +55,7 @@ import urllib.error
 import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from socketserver import ThreadingMixIn
+from socketserver import TCPServer, ThreadingMixIn
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 VERSION = "2.1.0"
@@ -106,6 +107,7 @@ UNIT_FILE = ENV("FATLLM_UNIT", "/etc/systemd/system/fatllm.service")
 RESTART = ENV("FATLLM_RESTART", "systemctl restart fatllm")   # how a node restarts itself (tests: true)
 
 JOBS_DIR = os.path.join(STATE_DIR, "jobs")
+RAM_JOBS_DIR = ENV("FATLLM_RAM_JOBS", "/run/fatllm-jobs")      # the same in memory, for when the disk is full
 SPOOL_DIR = os.path.join(STATE_DIR, "spool")
 PARTS_DIR = os.path.join(STATE_DIR, "parts")   # notes of half-finished uploads, so leftovers get removed
 AUDIT_LOG = os.path.join(LOG_DIR, "audit.log")
@@ -116,10 +118,13 @@ MAX_WAIT = 600
 MAX_OUTPUT = 1000000       # bytes of output per answer (head + tail kept)
 MAX_COMMAND = 10 * 1024 * 1024
 MAX_JSON = 64 * 1024 * 1024
-CHUNK = 4 * 1024 * 1024    # file bytes per hub<->node message
+CHUNK = 4 * 1024 * 1024    # file bytes per hub<->node message, at most
+FIRST_CHUNK = 512 * 1024   # an upload to a node starts with this; then as much as goes over in a few seconds
 MAX_RUNNING = 64
 MAX_CONNECTIONS = 600
+MAX_FROM_ONE = 200         # of them from one address, so that one client cannot take them all
 MAX_LOG = int(ENV("FATLLM_MAX_LOG", "") or 2 << 30)     # a command that prints more than this is stopped
+MAX_RAM_LOG = 64 << 20     # the same for one that writes into memory
 KEEP_DONE_JOBS = 6 * 3600
 PART_TTL = 6 * 3600
 FAIL_LIMIT = 30            # bad-key requests per IP per 10 minutes
@@ -135,6 +140,7 @@ MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 JOB_ID = re.compile(r"^[0-9a-f]{8,32}$")
 NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$")
 
+INSTANCE = secrets.token_hex(8)      # this run of the agent: tells a node from a copy of it (a cloned disk)
 LOCK = threading.Lock()
 JOBS = {}
 FAILS = {}
@@ -225,6 +231,31 @@ def same(a, b):
     return hmac.compare_digest(str(a).encode("utf-8", "replace"), str(b).encode("utf-8", "replace"))
 
 
+def text_bytes(text):
+    """UTF-8; a file name or output that was not UTF-8 gets its own bytes back."""
+    try:
+        return text.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "replace")
+
+
+def json_bytes(obj):
+    # (a broken character becomes its \uXXXX escape, which is valid JSON)
+    return (json.dumps(obj, ensure_ascii=False, indent=1) + "\n").encode("utf-8", "backslashreplace")
+
+
+SECRET = re.compile(rb"((?:fat|cli|node|join)_)([A-Za-z0-9_-]{20,})")
+
+
+def mask(data):
+    """Keys in bytes, starred out in place. For a read-only key: with one of these it could do anything."""
+    return SECRET.sub(lambda m: m.group(1) + b"*" * len(m.group(2)), data)
+
+
+def mask_text(text):
+    return mask(text.encode("utf-8", "surrogatepass")).decode("utf-8", "surrogatepass")
+
+
 def new_token(prefix):
     return prefix + secrets.token_urlsafe(32)
 
@@ -250,9 +281,9 @@ def audit(entry):
         with LOCK:
             if os.path.exists(AUDIT_LOG) and os.path.getsize(AUDIT_LOG) > 5 * 1024 * 1024:
                 os.replace(AUDIT_LOG, AUDIT_LOG + ".1")
-            with open(AUDIT_LOG, "a", encoding="utf-8") as f:
+            with open(AUDIT_LOG, "a", encoding="utf-8", errors="backslashreplace") as f:
                 f.write(line)
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
@@ -276,10 +307,12 @@ def lines_backwards(path, block=262144):
         yield rest.decode("utf-8", "replace")
 
 
-def read_audit(n=300, on=None):
+def read_audit(n=300, on=None, masked=False):
     out = []
     for path in (AUDIT_LOG, AUDIT_LOG + ".1"):
         for line in lines_backwards(path):
+            if masked:
+                line = mask_text(line)
             if not line.strip():
                 continue
             if line.startswith("{"):
@@ -370,27 +403,39 @@ def utf8_unfinished(data):
     return 0
 
 
-def read_log(path, offset=0, cap=MAX_OUTPUT, final=True):
+def masked_piece(f, offset, length):
+    """length bytes from offset with the keys starred out, also one that the piece would cut in two."""
+    start = max(0, offset - 128)
+    f.seek(start)
+    data = mask(f.read(offset - start + length + 128))
+    return data[offset - start:offset - start + length]
+
+
+def read_log(path, offset=0, cap=MAX_OUTPUT, final=True, masked=False):
     """(text, next offset, cut) of a job log from offset, keeping head and tail when it is too long.
     While the command runs (final=False) half a character at the end waits for the next read."""
+    def piece(f, at, n):
+        if masked:
+            return masked_piece(f, at, n)
+        f.seek(at)
+        return f.read(n)
+
     try:
         size = os.path.getsize(path)
     except OSError:
         return "", 0, False
     offset = max(0, min(offset, size))
     with open(path, "rb") as f:
-        f.seek(offset)
         if size - offset <= cap:
-            data = f.read(size - offset)
+            data = piece(f, offset, size - offset)
             hold = 0 if final else utf8_unfinished(data)
             if hold:
                 data = data[:-hold]
             return data.decode("utf-8", "replace"), offset + len(data), False
         head_n = cap // 5
         tail_n = cap - head_n
-        head = f.read(head_n)
-        f.seek(size - tail_n)
-        tail = f.read(tail_n)
+        head = piece(f, offset, head_n)
+        tail = piece(f, size - tail_n, tail_n)
     hold = 0 if final else utf8_unfinished(tail)
     end = size - hold
     if hold:
@@ -629,20 +674,36 @@ JOB_OUTER = ('trap : TERM INT HUP; "$1" -c "$2" bash 9<"$3"; c=$?; '
              'echo $c >"$4.tmp" && mv -f "$4.tmp" "$4"; exit $c')
 
 
-def job_file(jid, ext):
-    return os.path.join(JOBS_DIR, "%s.%s" % (jid, ext))
+def job_file(jid, ext, folder=None):
+    if folder is None:
+        folder = RAM_JOBS_DIR if os.path.exists(os.path.join(RAM_JOBS_DIR, jid + ".log")) else JOBS_DIR
+    return os.path.join(folder, "%s.%s" % (jid, ext))
+
+
+def signature(cmd):
+    return hashlib.sha256(cmd.encode("utf-8", "surrogatepass")).hexdigest()[:24]
+
+
+def disk_is_full(folder, need=1 << 20):
+    try:
+        s = os.statvfs(folder)
+    except OSError:
+        return False
+    return (s.f_bfree if os.geteuid() == 0 else s.f_bavail) * s.f_frsize < need
 
 
 class Job(object):
     """One command. On disk: ID.log (output), ID.json (what it is), ID.exit (its exit code); from
     these an agent that restarted picks its running and finished commands up again."""
 
-    def __init__(self, cmd, cwd, jid, who):
+    def __init__(self, cmd, cwd, jid, who, folder=JOBS_DIR):
         self.id = jid or secrets.token_hex(4)
         self.cmd = cmd
+        self.sig = signature(cmd)
+        self.folder = folder
+        self.timer = None
         self.cwd = cwd
         self.who = who
-        self.log_path = job_file(self.id, "log")
         self.started = time.time()
         self.ended = None
         self.exit_code = None
@@ -655,7 +716,36 @@ class Job(object):
         self.done = threading.Event()
         self.proc = None
 
+    @property
+    def log_path(self):
+        return self.file("log")
+
+    def file(self, ext):
+        return job_file(self.id, ext, self.folder)
+
     def start(self, stdin_data=None, timeout=0):
+        if disk_is_full(JOBS_DIR):
+            self.use_memory()
+        try:
+            self._start(stdin_data, timeout)
+        except OSError as e:
+            if e.errno not in (errno.ENOSPC, errno.EDQUOT, errno.EROFS) or not self.use_memory():
+                raise
+            self._start(stdin_data, timeout)
+
+    def use_memory(self):
+        """The disk is full (or read-only): commands must still run, for one to make room again."""
+        if self.folder == RAM_JOBS_DIR:
+            return False
+        try:
+            ensure_dirs(RAM_JOBS_DIR)
+        except OSError:
+            return False
+        self.folder = RAM_JOBS_DIR
+        self.note = "the disk of this server is full or read-only; the output is kept in memory"
+        return True
+
+    def _start(self, stdin_data, timeout):
         env = {k: v for k, v in os.environ.items() if not k.startswith("FATLLM_")}
         env.update({"PATH": SAFE_PATH, "HOME": "/root" if os.geteuid() == 0 else env.get("HOME", "/"),
                     "TERM": "dumb", "DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "a",
@@ -664,20 +754,20 @@ class Job(object):
         if os.geteuid() == 0:
             env.update({"USER": "root", "LOGNAME": "root"})
         stdin, opened = subprocess.DEVNULL, []
-        script = job_file(self.id, "sh")
+        script = self.file("sh")
         try:
-            write_atomic(script, self.cmd.encode("utf-8", "surrogateescape").replace(b"\0", b""),
-                         sync=False)
+            write_atomic(script, text_bytes(self.cmd).replace(b"\0", b""), sync=False)
             if stdin_data is not None:
-                spath = job_file(self.id, "in")
-                write_atomic(spath, stdin_data if isinstance(stdin_data, bytes) else str(stdin_data), sync=False)
+                spath = self.file("in")
+                write_atomic(spath, stdin_data if isinstance(stdin_data, bytes) else text_bytes(str(stdin_data)),
+                             sync=False)
                 stdin = open(spath, "rb")
                 opened.append(stdin)
                 os.unlink(spath)
             log = open(self.log_path, "wb")
             opened.append(log)
             self.proc = subprocess.Popen(["/bin/sh", "-c", JOB_OUTER, "fatllm-job", SHELL, JOB_INNER, script,
-                                          job_file(self.id, "exit")], cwd=self.cwd, stdin=stdin, stdout=log,
+                                          self.file("exit")], cwd=self.cwd, stdin=stdin, stdout=log,
                                          stderr=subprocess.STDOUT, env=env, start_new_session=True,
                                          close_fds=True)
         except BaseException:       # nothing ran: leave no trace, so the same id can be tried again
@@ -696,25 +786,29 @@ class Job(object):
     def watch(self, waiter):
         threading.Thread(target=waiter, daemon=True).start()
         if self.deadline:
-            t = threading.Timer(max(0.1, self.deadline - time.time()), self.kill)
+            self.timer = t = threading.Timer(max(0.1, self.deadline - time.time()), self.kill)
             t.daemon = True
             t.start()
+            if self.done.is_set():
+                t.cancel()
 
     def save(self):
         try:
-            write_atomic(job_file(self.id, "json"), json.dumps({
-                "id": self.id, "cmd": self.cmd[:4000], "cwd": self.cwd, "who": self.who, "started": self.started,
+            write_atomic(self.file("json"), json.dumps({
+                "id": self.id, "cmd": self.cmd[:4000], "sig": self.sig, "cwd": self.cwd, "who": self.who,
+                "started": self.started,
                 "pid": self.pid, "birth": self.birth, "boot": boot_id(), "deadline": self.deadline,
                 "killed": self.killed, "note": self.note}), sync=False)
         except (OSError, ValueError):
             pass
 
     @classmethod
-    def adopt(cls, jid):
+    def adopt(cls, jid, folder=JOBS_DIR):
         """A job an earlier run of the agent started: still running, finished, or lost."""
-        with open(job_file(jid, "json"), encoding="utf-8") as f:
+        with open(job_file(jid, "json", folder), encoding="utf-8") as f:
             m = json.load(f)
-        job = cls(str(m.get("cmd") or ""), m.get("cwd") or "/", jid, m.get("who") or "")
+        job = cls(str(m.get("cmd") or ""), m.get("cwd") or "/", jid, m.get("who") or "", folder)
+        job.sig = m.get("sig")
         job.started = float(m.get("started") or 0)
         job.killed, job.note = bool(m.get("killed")), str(m.get("note") or "")
         job.pid, job.birth, job.deadline = m.get("pid"), m.get("birth"), m.get("deadline") or 0
@@ -733,7 +827,7 @@ class Job(object):
         return bool(self.pid and self.birth is not None and proc_birth(self.pid) == self.birth)
 
     def read_exit(self):
-        path = job_file(self.id, "exit")
+        path = self.file("exit")
         try:
             with open(path) as f:
                 self.exit_code = int(f.read().strip())
@@ -749,7 +843,12 @@ class Job(object):
             self.ended = os.path.getmtime(self.log_path)
         except OSError:
             self.ended = time.time()
+        self.over()
+
+    def over(self):
         self.done.set()
+        if self.timer:
+            self.timer.cancel()
 
     def _follow(self):
         """Wait for a process that is not our child."""
@@ -770,8 +869,8 @@ class Job(object):
         self._finished()
 
     def _finished(self):
-        quiet_unlink(job_file(self.id, "sh"))
-        self.done.set()
+        quiet_unlink(self.file("sh"))
+        self.over()
         secs = round(self.ended - self.started, 1)
         audit({"a": "done", "on": NAME, "job": self.id, "exit": self.exit_code, "secs": secs})
         report_done(self.id, self.exit_code, secs)
@@ -800,15 +899,16 @@ class Job(object):
         return True
 
     def forget(self):
-        quiet_unlink(*[job_file(self.id, x) for x in ("log", "json", "exit", "sh", "in")])
+        quiet_unlink(*[self.file(x) for x in ("log", "json", "exit", "sh", "in")])
 
-    def result(self, offset=0):
+    def result(self, offset=0, masked=False):
         finished = self.done.is_set()    # before reading the log: a finished job's log is complete
-        output, following, truncated = read_log(self.log_path, offset, final=finished)
+        output, following, truncated = read_log(self.log_path, offset, final=finished, masked=masked)
+        cmd = mask_text(self.cmd) if masked else self.cmd
         r = {"job": self.id, "done": None if self.lost else finished, "exit_code": self.exit_code,
              "killed": self.killed, "seconds": round((self.ended or time.time()) - self.started, 1),
              "output": output, "output_bytes": following, "next_offset": following, "truncated": truncated,
-             "command": self.cmd if len(self.cmd) <= 300 else self.cmd[:300] + "...", "server": NAME}
+             "command": cmd if len(cmd) <= 300 else cmd[:300] + "...", "server": NAME}
         if self.note:
             r["note"] = self.note
         return r
@@ -826,16 +926,17 @@ def report_done(jid, code, secs):
 
 def adopt_jobs():
     """At start: take over the commands of the agent that ran before (update, crash, reboot)."""
-    try:
-        names = [n[:-5] for n in os.listdir(JOBS_DIR) if n.endswith(".json")]
-    except OSError:
-        return
-    for jid in names:
-        if JOB_ID.match(jid) and jid not in JOBS:
-            try:
-                JOBS[jid] = Job.adopt(jid)
-            except (OSError, ValueError, TypeError, AttributeError):
-                pass
+    for folder in (JOBS_DIR, RAM_JOBS_DIR):
+        try:
+            names = [n[:-5] for n in os.listdir(folder) if n.endswith(".json")]
+        except OSError:
+            continue
+        for jid in names:
+            if JOB_ID.match(jid) and jid not in JOBS:
+                try:
+                    JOBS[jid] = Job.adopt(jid, folder)
+                except (OSError, ValueError, TypeError, AttributeError):
+                    pass
 
 
 def prune_jobs():
@@ -844,7 +945,8 @@ def prune_jobs():
         for jid in [j.id for j in JOBS.values() if j.done.is_set() and (j.ended or 0) < cutoff]:
             JOBS.pop(jid).forget()
         known = set(JOBS)
-    sweep(JOBS_DIR, 86400, lambda name: name.split(".")[0] not in known)
+    for folder in (JOBS_DIR, RAM_JOBS_DIR):
+        sweep(folder, 86400, lambda name: name.split(".")[0] not in known)
 
 
 def sweep(folder, older_than, test=lambda name: True):
@@ -861,8 +963,24 @@ def sweep(folder, older_than, test=lambda name: True):
             pass
 
 
-def sweep_parts():
-    """Uploads that never finished (the connection died): remove their half files."""
+def part_note(target, live=False):
+    """Where it is written down that `target` is half an upload. live: one that only this run of the
+    agent writes, so after a restart it is a leftover."""
+    return os.path.join(PARTS_DIR, ("live-" if live else "") + hashlib.sha256(
+        target.encode("utf-8", "surrogateescape")).hexdigest()[:32])
+
+
+def note_part(target, live=False):
+    try:
+        ensure_dirs(PARTS_DIR)
+        with open(part_note(target, live), "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(target)
+    except OSError:
+        pass            # (this disk is full; the target may be on another one)
+
+
+def sweep_parts(start=False):
+    """Uploads that never finished (the connection or the agent died): remove their half files."""
     try:
         names = os.listdir(PARTS_DIR)
     except OSError:
@@ -870,11 +988,14 @@ def sweep_parts():
     for name in names:
         note = os.path.join(PARTS_DIR, name)
         try:
-            if os.path.getmtime(note) > time.time() - PART_TTL:
+            if name.startswith("live-"):
+                if not start:
+                    continue
+            elif os.path.getmtime(note) > time.time() - PART_TTL:
                 continue
             with open(note, encoding="utf-8", errors="surrogateescape") as f:
                 part = f.read()
-            if os.path.basename(part).startswith(".fatllm-") and part.endswith(".part"):
+            if os.path.basename(part).startswith(".fatllm-") and part.endswith((".part", ".tmp")):
                 quiet_unlink(part)
             os.unlink(note)
         except OSError:
@@ -891,7 +1012,7 @@ def housekeeping():
                 walls = time.time()
                 for p in open_ports():
                     for how, state in firewall(p):
-                        if state != "open":
+                        if state not in ("open", "limited"):
                             print("firewall: %s port %d %s" % (how, p, state), flush=True)
             if time.time() - last > 3600:
                 last = time.time()
@@ -905,19 +1026,20 @@ def housekeeping():
                     size = os.path.getsize(j.log_path)
                 except OSError:
                     continue
-                if size > MAX_LOG:
-                    j.kill("stopped: it printed more than %d MB" % (MAX_LOG >> 20))
+                most = MAX_RAM_LOG if j.folder == RAM_JOBS_DIR else MAX_LOG
+                if size > most:
+                    j.kill("stopped: it printed more than %d MB" % (most >> 20))
         except Exception as e:
             print("housekeeping: %s: %s" % (type(e).__name__, e), flush=True)
         time.sleep(5)
 
 
-def orphan_result(jid, offset=0):
+def orphan_result(jid, offset=0, masked=False):
     """A job of an older agent version that restarted: only its log is left."""
     path = job_file(jid, "log")
     if not os.path.exists(path):
         return None
-    output, following, truncated = read_log(path, offset)
+    output, following, truncated = read_log(path, offset, masked=masked)
     return {"job": jid, "done": None, "exit_code": None, "killed": False, "seconds": None,
             "output": output, "output_bytes": following, "next_offset": following, "truncated": truncated,
             "command": "", "server": NAME,
@@ -964,6 +1086,7 @@ RO_HIDDEN = re.compile(
 def ro_hidden(path):
     path = re.sub(r"^/+", "/", os.path.normpath(path))
     own = {os.path.dirname(os.path.abspath(p)) for p in (CONF_PATH, KEYS_FILE)} | {os.path.abspath(STATE_DIR)}
+    own |= {os.path.realpath(d) for d in own} | {os.path.abspath(RAM_JOBS_DIR)}     # (/var may be a link)
     if any(path == d or path.startswith(d + "/") for d in own):
         return True
     return bool(RO_HIDDEN.search(path))
@@ -1023,14 +1146,27 @@ def list_dir_text(d):
     return "%s (%d entries)\n%s\n" % (d["path"], len(lines), "\n".join(lines))
 
 
+def refuse_special(path):
+    """Only files are written: replacing /dev/null or a pipe with a file would break the server."""
+    try:
+        m = os.stat(path).st_mode
+    except OSError:
+        return
+    if stat.S_ISDIR(m):
+        raise OpError(400, "cannot write %s: it is a directory" % path)
+    if not stat.S_ISREG(m):
+        raise OpError(400, "%s is a device, pipe or socket, not a file; use a command for it" % path)
+
+
 def finish_write(tmp, path, mode):
+    refuse_special(path)
     if os.path.exists(path):
         st = os.stat(path)
-        os.chmod(tmp, st.st_mode & 0o7777 if mode is None else mode)
         try:
             os.chown(tmp, st.st_uid, st.st_gid)
         except OSError:
             pass
+        os.chmod(tmp, st.st_mode & 0o7777 if mode is None else mode)      # after chown: that clears setuid
     else:
         os.chmod(tmp, 0o644 if mode is None else mode)
     os.replace(tmp, path)
@@ -1040,6 +1176,7 @@ def write_file(path, chunks, mode=None, append=False):
     path = check_path(path)
     if os.path.islink(path):
         path = os.path.realpath(path)
+    refuse_special(path)
     parent = os.path.dirname(path) or "/"
     os.makedirs(parent, exist_ok=True)
     total = 0
@@ -1051,18 +1188,16 @@ def write_file(path, chunks, mode=None, append=False):
         if mode is not None:
             os.chmod(path, mode)
         return path, total
-    if os.path.isdir(path):
-        raise OpError(400, "cannot write %s: it is a directory" % path)
     tmp = os.path.join(parent, ".fatllm-%s.tmp" % secrets.token_hex(4))
     try:
+        note_part(tmp, live=True)
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
             for chunk in chunks:
                 f.write(chunk)
                 total += len(chunk)
         finish_write(tmp, path, mode)
     finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+        quiet_unlink(tmp, part_note(tmp, live=True))
     return path, total
 
 
@@ -1100,10 +1235,13 @@ def op_run(a, ctx):
             JOBS[new.id] = new
     if job is None:
         return orphan_result(jid)          # a retry of a job from an older agent version
+    if not new and job.sig and job.sig != signature(cmd):
+        raise OpError(409, "the id %s belongs to another command; this one was not run. Use a new id for a new "
+                           "command (or none)" % jid)
     if new:
-        audit({"a": "run", "on": NAME, "job": new.id, "ip": ctx.get("ip"), "key": ctx.get("who"),
-               "cwd": cwd, "cmd": cmd})
         try:
+            audit({"a": "run", "on": NAME, "job": new.id, "ip": ctx.get("ip"), "key": ctx.get("who"),
+                   "cwd": cwd, "cmd": cmd})
             new.start(a.get("stdin"), clamp(a.get("timeout", 0), 0, 7 * 86400, 0))
         except Exception as e:
             with LOCK:
@@ -1133,8 +1271,8 @@ def op_job(a, ctx):
             audit({"a": "kill", "on": NAME, "job": jid, "ip": ctx.get("ip"), "key": ctx.get("who")})
             job.kill()
         job.done.wait(clamp(a.get("wait", 30), 0, MAX_WAIT, 30))
-        return job.result(offset)
-    r = orphan_result(jid, offset)
+        return job.result(offset, masked=bool(ctx.get("ro")))
+    r = orphan_result(jid, offset, masked=bool(ctx.get("ro")))
     if r is None:
         raise OpError(404, "no such job (finished jobs are kept %d hours)" % (KEEP_DONE_JOBS // 3600))
     return r
@@ -1143,10 +1281,14 @@ def op_job(a, ctx):
 def op_jobs(a, ctx):
     with LOCK:
         jobs = sorted(JOBS.values(), key=lambda j: j.started, reverse=True)[:50]
+
+    def short(cmd):
+        cmd = mask_text(cmd) if ctx.get("ro") else cmd
+        return cmd if len(cmd) <= 300 else cmd[:300] + "..."
     return {"server": NAME, "jobs": [{
         "id": j.id, "done": j.done.is_set(), "exit_code": j.exit_code, "killed": j.killed,
         "started": int(j.started), "seconds": round((j.ended or time.time()) - j.started, 1),
-        "command": j.cmd if len(j.cmd) <= 300 else j.cmd[:300] + "..."} for j in jobs]}
+        "command": short(j.cmd)} for j in jobs]}
 
 
 def op_stat(a, ctx):
@@ -1176,15 +1318,18 @@ def op_read(a, ctx):
             st = os.fstat(f.fileno())
             if not stat.S_ISREG(st.st_mode):
                 raise OpError(400, "%s is not a regular file" % path)
-            f.seek(offset)
-            data = f.read(length)
+            if ctx.get("ro"):
+                data = masked_piece(f, offset, length)
+            else:
+                f.seek(offset)
+                data = f.read(length)
     except OSError as e:
         raise disk_error("read", path, e)
     if truthy(a.get("log", "1")) and offset == 0:
         audit({"a": "read", "on": NAME, "path": path, "ip": ctx.get("ip"), "key": ctx.get("who")})
     # files in /proc and /sys say size 0 but have content: only the end of the data tells
     end = offset + len(data)
-    return {"path": path, "size": max(st.st_size, end), "offset": offset, "data": b64e(data),
+    return {"path": path, "size": max(st.st_size, end), "offset": offset, "data": b64e(data), "file": st.st_ino,
             "eof": end >= st.st_size if st.st_size else len(data) < length}
 
 
@@ -1199,14 +1344,12 @@ def op_write(a, ctx):
                 path = os.path.realpath(path)
             upload = str(a.get("upload") or "")
             target = part_path(path, upload)
+            refuse_special(path)
             os.makedirs(os.path.dirname(target) or "/", exist_ok=True)
             more = truthy(a.get("append", ""))
             if not more:
                 quiet_unlink(target)
-                ensure_dirs(PARTS_DIR)
-                note = hashlib.sha256(target.encode("utf-8", "surrogateescape")).hexdigest()[:32]
-                with open(os.path.join(PARTS_DIR, note), "w", encoding="utf-8", errors="surrogateescape") as f:
-                    f.write(target)
+                note_part(target)
             fd = os.open(target, os.O_WRONLY | (os.O_APPEND if more else os.O_CREAT | os.O_TRUNC), 0o600)
             with os.fdopen(fd, "ab" if more else "wb") as f:
                 offset = a.get("offset")
@@ -1230,8 +1373,6 @@ def op_commit(a, ctx):
         raise OpError(400, "nothing uploaded for %s" % path)
     n = os.path.getsize(tmp)
     try:
-        if os.path.isdir(path):
-            raise OpError(400, "cannot write %s: it is a directory" % path)
         size = a.get("size")
         if size is not None and n != clamp(size, 0, 1 << 62, -1):
             raise OpError(409, "the upload is not complete (%d of %s bytes); send it again" % (n, size))
@@ -1239,8 +1380,7 @@ def op_commit(a, ctx):
     except OSError as e:
         raise disk_error("write", path, e)
     finally:
-        quiet_unlink(tmp, os.path.join(PARTS_DIR, hashlib.sha256(
-            tmp.encode("utf-8", "surrogateescape")).hexdigest()[:32]))
+        quiet_unlink(tmp, part_note(tmp))
     audit({"a": "write", "on": NAME, "path": path, "bytes": n, "ip": ctx.get("ip"), "key": ctx.get("who")})
     return {"path": path, "bytes": n}
 
@@ -1257,7 +1397,7 @@ def op_stats(a, ctx):
 
 
 def op_audit(a, ctx):
-    return {"entries": read_audit(clamp(a.get("n", 300), 1, 3000, 300))}
+    return {"entries": read_audit(clamp(a.get("n", 300), 1, 3000, 300), masked=bool(ctx.get("ro")))}
 
 
 def op_ping(a, ctx):
@@ -1311,7 +1451,8 @@ def nft_closed_chains():
 
 def firewall(port, change=True):
     """Is TCP `port` open in this server's own firewall? Opens it when it is not (one accept rule;
-    nothing else is touched). Returns [(tool, "open" | "opened" | "closed" | "failed: why")]."""
+    nothing else is touched). Returns [(tool, "open" | "opened" | "closed" | "limited" | "failed: why")];
+    limited: the owner has a rule of their own for this port (for some addresses only): it stays."""
     port, res = int(port), []
 
     def note(how, state):
@@ -1326,8 +1467,10 @@ def firewall(port, change=True):
 
     rc, out = tool("ufw", "status")
     if rc == 0 and re.search(r"^Status: active", out, re.M):
-        if re.search(r"^%d(/tcp)?\s+ALLOW( IN)?\s+Anywhere" % port, out, re.M):
+        if re.search(r"^%d(/tcp)?\s+(ALLOW|LIMIT)( IN)?\s+Anywhere" % port, out, re.M):
             note("ufw", "open")
+        elif re.search(r"^(\S+ )?%d(/tcp)?\s+((ALLOW|LIMIT)\b|(DENY|REJECT)( IN)?\s+Anywhere)" % port, out, re.M):
+            note("ufw", "limited")
         elif not change:
             note("ufw", "closed")
         else:
@@ -1340,6 +1483,8 @@ def firewall(port, change=True):
         p = "%d/tcp" % port
         if tool("firewall-cmd", "-q", "--query-port=" + p)[0] == 0:
             note("firewalld", "open")
+        elif re.search(r'port="%d".* accept' % port, tool("firewall-cmd", "--list-rich-rules")[1]):
+            note("firewalld", "limited")
         elif not change:
             note("firewalld", "closed")
         else:
@@ -1354,6 +1499,8 @@ def firewall(port, change=True):
         rule = ("INPUT", "-p", "tcp", "--dport", str(port), "-m", "comment", "--comment", "fatllm", "-j", "ACCEPT")
         if tool(ipt, "-C", *rule)[0] == 0:
             note(ipt, "open")
+        elif re.search(r"^-A INPUT -s .*--dport %d\b.*-j ACCEPT" % port, out, re.M):
+            note(ipt, "limited")
         elif not change:
             note(ipt, "closed")
         else:
@@ -1513,8 +1660,9 @@ def op_doctor(a, ctx):
     for p in ports:
         for how, state in firewall(p, change=fix):
             seen = True
-            add("good" if state in ("open", "opened") else "bad", "firewall",
-                "%s: port %d %s" % (how, p, "was closed; opened it" if state == "opened" else state))
+            add("good" if state in ("open", "opened") else "warn" if state == "limited" else "bad", "firewall",
+                "%s: port %d %s" % (how, p, {"opened": "was closed; opened it", "limited": "is open only as your "
+                                             "own rule says (left as it is)"}.get(state, state)))
     if not seen:
         add("good", "firewall", "nothing on this server blocks port %s" % ", ".join(str(p) for p in ports))
     if host:
@@ -1690,8 +1838,8 @@ def op_set_hub(a, ctx):
 def op_uninstall(a, ctx):
     audit({"a": "uninstall", "on": NAME, "key": ctx.get("who")})
     detached("sleep 2; systemctl disable --now fatllm; rm -f /etc/systemd/system/fatllm.service; "
-             "systemctl daemon-reload; rm -rf /opt/fatllm /etc/fatllm /var/lib/fatllm /var/log/fatllm "
-             "/usr/local/bin/fatllm /usr/local/bin/fatllm.old")
+             "systemctl daemon-reload; rm -rf /opt/fatllm /etc/fatllm /var/lib/fatllm /var/log/fatllm /run/fatllm-jobs "
+             "/usr/local/bin/fatllm /usr/local/bin/fatllm.old; [ ! -L /usr/bin/fatllm ] || rm -f /usr/bin/fatllm")
     return {"removed": True}
 
 
@@ -1735,11 +1883,44 @@ class NodeLink(object):
         self.turn = 0           # the newest poll; an older one that is still held open gives up
         self.last_seen = 0
         self.info = {}
+        self.instance = ""      # the run of the agent that polls; one that was replaced and still comes
+        self.replaced = {}      # back is another machine with the same key (a copy of its disk)
+        self.refused = {}
+        self.clash = None       # (time, address) of the last such poll
 
     def online(self):
         # last_seen moves only when we actually hear from the node (a poll arrives, a result
         # arrives), never because the hub itself is still holding an old poll open.
         return time.time() - self.last_seen < NODE_ONLINE
+
+    def admit(self, instance, ip):
+        """False for a second machine that uses this server's name and key at the same time: commands
+        would run on one of the two at random."""
+        if not instance:
+            return True                     # an older agent does not say
+        with self.cond:
+            if instance != self.instance:
+                if self.online() and instance in self.refused:
+                    self.clash = (time.time(), ip)
+                    return False
+                if self.online() and instance in self.replaced:       # it was not a restart: both are alive
+                    self.refused[self.instance] = time.time()
+                    self.clash = (time.time(), ip)
+                    print("two machines use the key of server %s" % self.name, flush=True)
+                self.replaced[self.instance] = time.time()
+                self.instance = instance
+                self.refused.pop(instance, None)
+                for old in (self.replaced, self.refused):
+                    while len(old) > 20:
+                        old.pop(min(old, key=old.get))
+            self.replaced.pop(instance, None)
+        return True
+
+    def note(self):
+        if self.clash and time.time() - self.clash[0] < 900:
+            return ("another machine uses this server's name and key (a copy of its disk?), last from %s; it gets "
+                    "nothing to do. Join it again with a name of its own" % self.clash[1])
+        return ""
 
     def arrived(self, got):
         """A new poll with the list of requests the node received: requeue what it never got."""
@@ -1770,6 +1951,10 @@ class NodeLink(object):
                     items.append(item)
                     if acks:
                         self.sent[item["rid"]] = item
+        for item in items:                  # a command is in the activity log from the moment it goes out
+            log = item.pop("log", None)
+            if log and first_time(SEEN_RUNS, (log["on"], log["job"])):
+                audit(log)
         return items
 
     def put_back(self, items, acks):
@@ -1786,7 +1971,7 @@ REMOTE_DONE = deque(maxlen=2000)
 SEEN_RUNS = deque(maxlen=2000)
 SEEN_LOCK = threading.Lock()
 COUNTER = [0]
-OP_TIMEOUTS = {"run": 30, "job": 30, "read": 180, "write": 180, "commit": 60, "update": 60}
+OP_TIMEOUTS = {"run": 30, "job": 30, "read": 180, "write": 180, "commit": 60, "update": 60, "doctor": 90}
 
 
 def link_for(name):
@@ -1824,6 +2009,10 @@ def remote_call(name, op, args, ctx):
     rid = secrets.token_hex(8)
     item = {"rid": rid, "op": op, "args": args,
             "ctx": {"ip": ctx.get("ip"), "who": "hub:%s" % ctx.get("who", ""), "ro": bool(ctx.get("ro"))}}
+    job = args.get("id") if op in ("run", "job") else None
+    if op == "run":
+        item["log"] = {"t": iso(), "a": "run", "on": name, "job": job, "ip": ctx.get("ip"), "key": ctx.get("who"),
+                       "cwd": args.get("cwd") or "~", "cmd": args.get("cmd")}
     ev, box = threading.Event(), {}
     with lk.cond:
         COUNTER[0] += 1
@@ -1844,11 +2033,17 @@ def remote_call(name, op, args, ctx):
                 taken = False
             except ValueError:
                 taken = True
-        if not lk.online():
-            raise OpError(503, "server %s went offline%s; it reconnects by itself (ask again with the "
-                               "same job id)" % (name, " while working on this" if taken else ""))
-        raise OpError(504, "server %s did not answer within %ds (a command keeps running there; "
-                           "ask for its job again)" % (name, timeout))
+        online = lk.online()
+        state = "did not answer within %ds" % timeout if online else "went offline (it reconnects by itself)"
+        if not taken:
+            hint = "nothing was started there"
+        elif op == "run":
+            hint = "the command may be running there: do not start it again, ask for job %s" % job
+        elif job:
+            hint = "ask for job %s again" % job
+        else:
+            hint = "try again"
+        raise OpError(504 if online else 503, "server %s %s; %s" % (name, state, hint))
     if not box.get("ok"):
         raise OpError(int(box.get("code") or 500), box.get("error") or "the server reported an error")
     return box.get("data")
@@ -1869,9 +2064,6 @@ def call(server, op, args, ctx):
         args["id"] = str(args.get("id") or secrets.token_hex(4)).lower()
         if not JOB_ID.match(args["id"]):
             raise OpError(400, "id must be 8-32 lowercase hex characters")
-        if first_time(SEEN_RUNS, (server, args["id"])):
-            audit({"a": "run", "on": server, "job": args["id"], "ip": ctx.get("ip"), "key": ctx.get("who"),
-                   "cwd": args.get("cwd") or "~", "cmd": cmd})
     data = remote_call(server, op, args, ctx)
     if isinstance(data, dict):
         data["server"] = server
@@ -1937,6 +2129,8 @@ def servers():
              "created": n.get("created"), "joining": n["name"] in joining and not lk.last_seen}
         e.update({k: v for k, v in (lk.info or {}).items() if k in (
             "hostname", "os", "kernel", "arch", "cpus", "version", "mem_total", "uptime_s", "via", "note")})
+        if lk.note():
+            e["note"] = lk.note()
         if n.get("update"):
             e["update_waiting"] = True
         out.append(e)
@@ -2073,6 +2267,7 @@ def mcp_call(params, ctx):
         raise McpError(-32602, "arguments must be an object")
 
     def text(t, error=False):
+        t = text_bytes(t).decode("utf-8", "replace")        # strict clients refuse broken characters
         return {"content": [{"type": "text", "text": t}], "isError": error}
 
     server = args.get("server") or None
@@ -2230,6 +2425,10 @@ python3 -m py_compile /opt/fatllm/agent.py.new || die "the downloaded agent is b
 mv /opt/fatllm/agent.py.new /opt/fatllm/agent.py; chmod 755 /opt/fatllm/agent.py
 fetch ui.sh /opt/fatllm/ui.sh
 fetch fatllm /usr/local/bin/fatllm.new && chmod 755 /usr/local/bin/fatllm.new && mv /usr/local/bin/fatllm.new /usr/local/bin/fatllm
+# sudo on RHEL-like systems does not look in /usr/local/bin
+if [ ! -e /usr/bin/fatllm ] && grep -hs '^[[:space:]]*Defaults.*secure_path' /etc/sudoers | grep -qv /usr/local/bin; then
+  ln -s /usr/local/bin/fatllm /usr/bin/fatllm 2>/dev/null || true
+fi
 CA=""
 if [ -n "$PIN" ]; then fetch hub.pem /etc/fatllm/hub.pem; CA=/etc/fatllm/hub.pem; fi
 umask 077
@@ -2391,6 +2590,7 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 120  # per socket read/write, so a stalled client cannot hold a thread for ever
     disable_nagle_algorithm = True   # short answers leave at once
     keep = False
+    also = ""
 
     def log_message(self, fmt, *args):  # request lines carry the key: never log them
         pass
@@ -2440,7 +2640,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def send(self, code, body, ctype="text/plain; charset=utf-8", headers=None):
         if isinstance(body, str):
-            body = body.encode("utf-8")
+            body = text_bytes(body)
         keep = self.keep and self._consumed
         self.drain()
         self.send_response(code)
@@ -2451,6 +2651,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         if not keep:
             self.send_header("Connection", "close")
+        if self.also:       # the hub's other address, for a client that cannot reach this one some day
+            self.send_header("X-Fatllm-Also", self.also)
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -2459,8 +2661,7 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = not keep
 
     def send_json(self, code, obj, headers=None):
-        self.send(code, json.dumps(obj, ensure_ascii=False, indent=1) + "\n", "application/json; charset=utf-8",
-                  headers)
+        self.send(code, json_bytes(obj), "application/json; charset=utf-8", headers)
 
     def fail(self, e):
         if self.want_json:
@@ -2475,10 +2676,10 @@ class Handler(BaseHTTPRequestHandler):
                 line = self.rfile.readline(65537)
                 if not line:
                     raise BadBody("it ended early")
-                try:
-                    size = int(line.split(b";")[0].strip() or b"0", 16)
-                except ValueError:
+                size = line.split(b";")[0].strip()
+                if not re.match(rb"^[0-9A-Fa-f]{1,15}$", size):       # (int() would take -1 and 1_0 too)
                     raise BadBody("bad chunk size")
+                size = int(size, 16)
                 if size == 0:
                     while True:
                         trailer = self.rfile.readline(65537)
@@ -2498,10 +2699,10 @@ class Handler(BaseHTTPRequestHandler):
                     yield chunk
                 self.rfile.readline()
         else:
-            try:
-                n = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
+            n = (self.headers.get("Content-Length") or "0").strip()
+            if not re.match(r"^[0-9]{1,18}$", n):
                 raise BadBody("bad Content-Length")
+            n = int(n)
             if limit and n > limit:
                 raise BodyTooLarge()
             while n > 0:
@@ -2601,6 +2802,7 @@ class Handler(BaseHTTPRequestHandler):
         self.want_json = False
         self._consumed = False
         self.keep = False
+        self.also = ""
         try:
             kind, rec, self.token, path = self.authorize()
             if not kind:
@@ -2610,13 +2812,16 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(429, "too many attempts\n")
                 note_failure(ip)
                 return self.send(404, "not found\n")
-            q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            q = {k: v[0] for k, v in parse_qs(
+                urlsplit(self.path).query, errors="surrogateescape").items()}       # (names that are not UTF-8)
             self.want_json = truthy(q.get("json", "")) or "application/json" in (self.headers.get("Content-Type") or "")
             if kind == "node":
                 return self.route_node(rec, path)
             if kind == "join":
                 return self.route_join(rec, path, q)
             LAST_USED[rec["name"]] = now()
+            if NAME_URL and MODE == "direct" and PUBLIC_URL:
+                self.also = PUBLIC_URL if self.root() == NAME_URL else NAME_URL
             self.ctx = {"ip": ip, "who": rec["name"], "ro": bool(rec.get("ro"))}
             return self.route_key(rec, path, q)
         except OpError as e:
@@ -2707,7 +2912,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, call(self.target(q), "doctor", {}, self.ctx))
         if path == "/audit" and get:
             return self.send_json(200, {"entries": read_audit(clamp(q.get("n", 300), 1, 3000, 300),
-                                                              q.get("on") or None)})
+                                                              q.get("on") or None, bool(key.get("ro")))})
         if path in ("/mcp", "/mcp/"):
             if m == "POST":
                 return self.h_mcp()
@@ -2731,7 +2936,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise OpError(400, "body is not a JSON object")
             cmd = params.get("cmd") or params.get("command") or ""
         else:
-            cmd = raw.decode("utf-8", "replace")
+            cmd = raw.decode("utf-8", "surrogateescape")        # every byte as it was sent
 
         def opt(name, default=None):
             return params[name] if name in params else q.get(name, default)
@@ -2790,7 +2995,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         if truthy(q.get("download", "")):
             self.send_header("Content-Disposition",
-                             "attachment; filename*=UTF-8''%s" % quote(os.path.basename(path) or "file"))
+                             "attachment; filename*=UTF-8''%s" % quote(os.path.basename(path) or "file",
+                                                                       errors="surrogateescape"))
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
@@ -2799,6 +3005,8 @@ class Handler(BaseHTTPRequestHandler):
         at, chunk = start, first
         while True:
             data = b64d(chunk["data"])
+            if chunk.get("file") != first.get("file"):
+                return      # another file is there now: no mix of the two (the client sees it was cut)
             if known:
                 data = data[:max(0, size - at)]
             self.wfile.write(data)
@@ -2834,17 +3042,19 @@ class Handler(BaseHTTPRequestHandler):
             with open(spool, "rb") as f:
                 if append:
                     while True:
-                        data = f.read(CHUNK)
+                        data = f.read(FIRST_CHUNK)
                         if not data:
                             break
                         call(on, "write", {"path": path, "data": b64e(data), "append": True, "mode": mode}, self.ctx)
                     return self.send_json(200, {"path": path, "bytes": size, "server": on})
-                sent, upload = 0, secrets.token_hex(8)
+                sent, upload, piece = 0, secrets.token_hex(8), FIRST_CHUNK
                 while sent < size or sent == 0:
-                    data = f.read(CHUNK)
+                    data, t = f.read(piece), time.time()
                     call(on, "write", {"path": path, "data": b64e(data), "part": True, "append": sent > 0,
                                        "offset": sent, "upload": upload}, self.ctx)
                     sent += len(data)
+                    t = time.time() - t       # commands for this server wait behind a piece: keep it short
+                    piece = min(CHUNK, piece * 2) if t < 2 else max(128 << 10, piece // 2) if t > 6 else piece
                     if not data:
                         break
             r = call(on, "commit", {"path": path, "mode": mode, "size": size, "upload": upload}, self.ctx)
@@ -2872,7 +3082,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def h_client(self):
         try:
-            with open(CLIENT_SCRIPT) as f:
+            with open(CLIENT_SCRIPT, encoding="utf-8") as f:
                 script = f.read()
         except OSError:
             return self.send(404, "client script not installed\n")
@@ -3072,6 +3282,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/node/poll" and self.command == "POST":
             body = self.read_json(1 << 20)
             lk = link_for(name)
+            if not lk.admit(str(body.get("me") or "")[:32], self.client_ip()):
+                return self.send(409, "another machine is connected with this server's name and key\n")
             with lk.cond:
                 first_contact = not lk.last_seen   # tested and set atomically, so two first polls don't both fire
                 lk.last_seen = time.time()
@@ -3094,12 +3306,27 @@ class Handler(BaseHTTPRequestHandler):
             def answer(items):
                 return json.dumps({"requests": items, "hub": NAME, "hub_version": VERSION,
                                    "url": PUBLIC_URL, "alt": NAME_URL, "beat": HEARTBEAT}).encode("utf-8")
+
+            def push(data):
+                """Piece by piece: over a slow line a file takes a while, and the node cannot poll meanwhile."""
+                for i in range(0, len(data), 65536):
+                    self.wfile.write(data[i:i + 65536])
+                    lk.last_seen = time.time()
             beat = clamp(body.get("beat", 0), 0, 30, 0)
             items = []
             try:
                 if not beat:
                     items = lk.take(turn, wait, acks)
-                    return self.send(200, answer(items), "application/json; charset=utf-8")
+                    data = answer(items)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                    if not self.keep:
+                        self.send_header("Connection", "close")
+                    self.end_headers()
+                    push(data)
+                    self.close_connection = not self.keep
+                    return
                 # a space every few seconds until there is work: both sides notice a dead link soon
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -3114,15 +3341,13 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     self.wfile.write(b"1\r\n \r\n")
                 data = answer(items)
-                self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(data), data))
+                push(b"%x\r\n%s\r\n0\r\n\r\n" % (len(data), data))
                 self.close_connection = not self.keep
                 return
             except Exception:
                 lk.put_back(items, acks)    # the node went away: keep its work for the next poll
                 self.close_connection = True
-                if beat:
-                    return              # the answer has begun: nothing more can be said here
-                raise
+                return
         if path == "/node/result" and self.command == "POST":
             body = self.read_json(MAX_JSON)
             lk = link_for(name)
@@ -3176,21 +3401,47 @@ class Server(ThreadingMixIn, HTTPServer):
     request_queue_size = 128
     ssl_ctx = None
     slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+    clients = {}            # address -> its open connections
+    clients_lock = threading.Lock()
+
+    def server_bind(self):
+        # (HTTPServer asks DNS for this machine's full name here: with a dead DNS the start takes long)
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+    def enter(self, ip):
+        with self.clients_lock:
+            n = self.clients.get(ip, 0)
+            if n >= MAX_FROM_ONE and ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                return False
+            if not self.slots.acquire(False):
+                return False
+            self.clients[ip] = n + 1
+            return True
+
+    def leave(self, ip):
+        with self.clients_lock:
+            n = self.clients.get(ip, 1) - 1
+            if n > 0:
+                self.clients[ip] = n
+            else:
+                self.clients.pop(ip, None)
+            self.slots.release()
 
     def process_request(self, request, client_address):
-        if not self.slots.acquire(False):       # a flood: drop it instead of filling the memory
+        if not self.enter(client_address[0]):       # a flood: drop it instead of filling the memory
             return self.shutdown_request(request)
         try:
             ThreadingMixIn.process_request(self, request, client_address)
         except Exception:
-            self.slots.release()
+            self.leave(client_address[0])
             raise
 
     def process_request_thread(self, request, client_address):
         try:
             ThreadingMixIn.process_request_thread(self, request, client_address)
         finally:
-            self.slots.release()
+            self.leave(client_address[0])
 
     def handle_error(self, request, client_address):
         e = sys.exc_info()[1]
@@ -3220,6 +3471,7 @@ def hub_main():
     ensure_dirs(STATE_DIR, JOBS_DIR, SPOOL_DIR, PARTS_DIR, LOG_DIR)
     STORE.data()  # create keys.json (or migrate a version 1 key) before the first request
     cli_token(create=True)
+    sweep_parts(start=True)
     adopt_jobs()
     threading.Thread(target=housekeeping, daemon=True).start()
     Server.address_family = socket.AF_INET6 if ":" in LISTEN else socket.AF_INET
@@ -3525,20 +3777,29 @@ class HubLink(object):
 
     def test(self):
         """Try every way to the hub once: [(description, "" or the error)]. For `fatllm doctor`."""
-        out = []
-        for route in self.routes:
+        routes = list(self.routes)
+        out = [(r.describe(), "no answer in time") for r in routes]
+
+        def one(i, route):
             try:
                 self.open(route, 12).close()
-                out.append((route.describe(), ""))
+                out[i] = (route.describe(), "")
             except Exception as e:
-                out.append((route.describe(), str(getattr(e, "reason", None) or e or type(e).__name__)))
-        return out
+                out[i] = (route.describe(), str(getattr(e, "reason", None) or e or type(e).__name__))
+        threads = [threading.Thread(target=one, args=x, daemon=True) for x in enumerate(routes)]
+        for t in threads:
+            t.start()
+        end = time.time() + 30
+        for t in threads:
+            t.join(max(0, end - time.time()))
+        return list(out)
 
 
 def node_main():
     if not HUB_URL or len(NODE_TOKEN) < 20:
         sys.exit("FATLLM_HUB and FATLLM_NODE_TOKEN are needed; join again from the hub.")
     ensure_dirs(STATE_DIR, JOBS_DIR, PARTS_DIR, LOG_DIR)
+    sweep_parts(start=True)
     adopt_jobs()
     refresh_unit()
     threading.Thread(target=housekeeping, daemon=True).start()
@@ -3596,7 +3857,7 @@ def node_main():
     while True:
         try:
             wait = POLL_WAIT if connected else 0        # the first poll answers at once
-            body = {"wait": wait, "got": got}
+            body = {"wait": wait, "got": got, "me": INSTANCE}
             patience = wait + 20
             if beats and wait and link.route.pins:      # (a web server in between could hold the beats back)
                 body["beat"] = HEARTBEAT
@@ -3645,9 +3906,10 @@ def node_main():
         except HubHTTPError as e:
             connected = False
             msg = ("the hub does not know this server any more (removed?); join again" if e.code == 404
-                   else "the hub answered %s" % e.code)
+                   else "another machine is connected with this server's name and key (a copy of this disk?); join this "
+                        "one again with a name of its own" if e.code == 409 else "the hub answered %s" % e.code)
             node_status(connected=False, error=msg, via=link.describe())
-            time.sleep(60 if e.code == 404 else min(backoff, 30))
+            time.sleep(60 if e.code == 404 else 20 if e.code == 409 else min(backoff, 30))
             backoff = min(backoff * 2, 30)
         except Exception as e:
             was, connected = connected, False
@@ -3865,6 +4127,20 @@ def admin(argv):
                  "open-ports [PORT...], close-ports [PORT...]")
 
 
+def utf8_names():
+    """Python 3.6 started without a language reads file names as ASCII: start once more with UTF-8."""
+    if sys.getfilesystemencoding().lower().replace("-", "") == "utf8" or ENV("FATLLM_UTF8"):
+        return
+    for name in ("C.UTF-8", "C.utf8", "en_US.UTF-8"):
+        try:
+            locale.setlocale(locale.LC_CTYPE, name)
+        except locale.Error:
+            continue
+        env = dict(os.environ, LC_CTYPE=name, FATLLM_UTF8="1")
+        env.pop("LC_ALL", None)
+        os.execve(sys.executable, [sys.executable] + sys.argv, env)
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "admin":
         try:
@@ -3873,6 +4149,7 @@ def main():
             sys.exit(e.message)
         except BrokenPipeError:
             sys.exit(0)
+    utf8_names()
     if ROLE == "node":
         return node_main()
     return hub_main()

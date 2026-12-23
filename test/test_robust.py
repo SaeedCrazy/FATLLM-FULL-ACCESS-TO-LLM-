@@ -11,6 +11,7 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -104,6 +105,43 @@ class ReadOnlyKeyTest(HubCase):
             self.assertTrue(json.loads(body)["result"]["isError"], path)
             self.assertNotIn(TOKEN.encode(), body)
 
+    def test_keys_in_what_it_may_read_are_starred_out(self):
+        stars = "fat_" + "*" * (len(TOKEN) - 4)
+        _, h, _ = self.run_cmd("echo before %s after" % TOKEN)
+        jid = h["X-Job"]
+        note = os.path.join(self.files, "notes.txt")
+        with open(note, "w") as f:
+            f.write("x" * 100 + TOKEN + "\nend\n")
+        for path in ("/job/" + jid, "/job/%s?json=1" % jid, "/job/%s?raw=1" % jid, "/jobs", "/audit?json=1",
+                     "/file?path=" + quote(note)):
+            code, _, body = self.ro.call(path)
+            self.assertEqual(code, 200, path)
+            self.assertNotIn(TOKEN.encode(), body, path)
+            self.assertIn(stars.encode(), body, path)
+        # not even in pieces that begin in the middle of it
+        whole = self.ro.call("/file?path=" + quote(note))[2]
+        for at in range(100, 100 + len(TOKEN), 7):
+            code, _, body = self.ro.call("/file?path=" + quote(note), headers={"Range": "bytes=%d-" % at})
+            self.assertEqual((code, body), (206, whole[at:]))
+        for name, args in (("job_status", {"job_id": jid}), ("read_file", {"path": note})):
+            _, _, body = self.ro.mcp("tools/call", {"name": name, "arguments": args})
+            self.assertNotIn(TOKEN.encode(), body)
+            self.assertIn(stars.encode(), body)
+        self.assertIn(TOKEN.encode(), self.c.call("/job/" + jid)[2])            # the full key sees it all
+
+    def test_a_linked_settings_folder_stays_closed(self):
+        real = os.path.join(self.tmp, "real")
+        os.makedirs(real)
+        with open(os.path.join(real, "keys.json"), "w") as f:
+            f.write("{}")
+        link = os.path.join(self.tmp, "linked")
+        os.symlink(real, link)
+        a = load_agent("fatllm_agent_ro", FATLLM_KEYS=os.path.join(link, "keys.json"),
+                       FATLLM_CONF=os.path.join(link, "fatllm.env"), FATLLM_STATE_DIR=os.path.join(self.tmp, "s2"))
+        for path in (os.path.join(real, "keys.json"), os.path.join(link, "keys.json")):
+            with self.assertRaises(a.OpError):
+                a.call(None, "read", {"path": path}, {"ro": True})
+
     def test_it_still_looks_at_the_rest(self):
         plain = os.path.join(self.files, "plain.txt")
         with open(plain, "w") as f:
@@ -167,6 +205,36 @@ class CommandTest(HubCase):
         with open(f) as fh:
             self.assertEqual(fh.read(), "x\n")
         self.assertEqual(got, ["3"] * 25)
+
+    def test_an_id_belongs_to_one_command(self):
+        jid = "0f1e2d3c4b"
+        self.assertEqual(self.run_cmd("echo first", "id=" + jid)[0], 200)
+        self.assertIn("first", self.run_cmd("echo first", "id=" + jid)[2])
+        code, _, body = self.run_cmd("echo second", "id=" + jid)
+        self.assertEqual(code, 409, body)
+        self.assertIn("another command", body)
+
+    def test_bytes_that_are_not_text(self):
+        code, _, body = self.c.call("/run", b"printf '\xff\xfe' | od -An -tx1", "POST")
+        self.assertIn(b"ff fe", body)
+        # half an emoji, as a careless JSON writer sends it: an answer, and everything goes on working
+        code, _, body = self.c.call("/run", b'{"cmd": "echo \\ud83d ok"}', "POST", {"Content-Type": "application/json"})
+        self.assertEqual(code, 200, body)
+        self.assertIn("ok", json.loads(body)["output"])
+        for path in ("/jobs", "/jobs?json=1", "/audit?json=1", "/audit"):
+            self.assertEqual(self.c.call(path)[0], 200, path)
+        self.assertTrue(json.loads(self.c.call("/jobs?json=1")[2])["jobs"])
+        _, _, body = self.c.mcp("tools/call", {"name": "run_command", "arguments": {"command": "printf 'a\\377b'"}})
+        self.assertFalse(json.loads(body)["result"].get("isError"), body)
+
+    def test_the_time_limit_ends_with_its_command(self):
+        a = load_agent("fatllm_agent_timer", FATLLM_STATE_DIR=os.path.join(self.tmp, "timer"))
+        a.ensure_dirs(a.STATE_DIR, a.JOBS_DIR, a.LOG_DIR)
+        job = a.Job("true", "/", None, "x")
+        job.start(None, 3600)
+        self.assertTrue(job.done.wait(10))
+        self.assertTrue(wait_until(job.timer.finished.is_set, 5))
+        self.assertFalse(job.killed)
 
     def test_kill_reaches_what_ignores_a_polite_request(self):
         f = os.path.join(self.files, "stubborn")
@@ -242,6 +310,55 @@ class RestartTest(HubCase):
         self.assertIn("no exit code", r["note"])
 
 
+@unittest.skipUnless(os.geteuid() == 0 and shutil.which("mount"), "needs root")
+class FullDiskTest(unittest.TestCase):
+    def test_commands_still_run_when_the_disk_is_full(self):
+        """How else would one make room on it? The state folder is a tiny disk that is full to the last byte."""
+        tmp = tempfile.mkdtemp()
+        state, ram, port = os.path.join(tmp, "state"), os.path.join(tmp, "ram"), free_port()
+        os.makedirs(state)
+        if subprocess.call(["mount", "-t", "tmpfs", "-o", "size=6m", "tmpfs", state], stderr=subprocess.DEVNULL):
+            shutil.rmtree(tmp)
+            self.skipTest("cannot mount here")
+        proc = None
+        try:
+            keys = os.path.join(tmp, "keys.json")
+            write_keys(keys)
+            env = dict(os.environ, FATLLM_ROLE="hub", FATLLM_LOCAL_PORT=str(port), FATLLM_KEYS=keys,
+                       FATLLM_LISTEN="127.0.0.1", FATLLM_STATE_DIR=state, FATLLM_LOG_DIR=os.path.join(state, "log"),
+                       FATLLM_RAM_JOBS=ram)
+            proc = start_agent(env)
+            c = Client("http://127.0.0.1:%d/%s" % (port, TOKEN))
+            self.assertTrue(wait_until(lambda: c.call("/info")[0] == 200))
+            with open(os.path.join(state, "big"), "wb", 0) as f:
+                try:
+                    while f.write(b"x" * 1000):
+                        pass
+                except OSError:
+                    pass
+            code, h, body = c.call("/run?json=1", b"echo it runs; cat; exit 4", "POST")
+            r = json.loads(body)
+            self.assertEqual((code, r["exit_code"], r["output"]), (200, 4, "it runs\n"), r)
+            self.assertIn("disk", r["note"])
+            slow = json.loads(c.call("/run?json=1&wait=0", b"sleep 4; echo late; exit 5", "POST")[2])["job"]
+            proc.terminate()
+            proc.wait(5)
+            proc = start_agent(env)                 # it even survives a restart of the agent
+            self.assertTrue(wait_until(lambda: c.call("/info")[0] == 200))
+            r = json.loads(c.call("/job/%s?json=1&wait=20" % slow)[2])
+            self.assertEqual((r["exit_code"], r["output"]), (5, "late\n"), r)
+            self.assertEqual(c.call("/run", ("rm %s/big" % state).encode(), "POST")[0], 200)
+            r = json.loads(c.call("/run?json=1", b"echo normal", "POST")[2])
+            self.assertFalse(r.get("note"))
+            self.assertTrue(os.path.exists(os.path.join(state, "jobs", r["job"] + ".log")))
+        finally:
+            if proc:
+                proc.terminate()
+                proc.wait(5)
+            subprocess.call(["umount", "-l", state])
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class DiskTest(HubCase):
     extra = {"FATLLM_MAX_LOG": "3000000"}
 
@@ -272,6 +389,80 @@ class FileTest(HubCase):
             self.assertEqual(self.get(path, timeout=10)[0], 400)
             self.assertLess(time.time() - t, 5)
 
+    def test_a_device_or_pipe_is_never_replaced_by_a_file(self):
+        fifo = os.path.join(self.files, "pipe2")
+        os.mkfifo(fifo)
+        code, _, body = self.c.call("/file?path=" + quote(fifo), b"data", "PUT")
+        self.assertEqual(code, 400)
+        self.assertIn(b"not a file", body)
+        self.assertTrue(stat.S_ISFIFO(os.stat(fifo).st_mode))
+        a = load_agent("fatllm_agent_dev", FATLLM_STATE_DIR=os.path.join(self.tmp, "dev"))
+        for op, args in (("write", {"data": "eA==", "append": True, "upload": "abcdef0123"}),
+                         ("write", {"data": "eA=="}), ("commit", {"upload": "abcdef0123", "size": 1})):
+            with self.assertRaises(a.OpError):
+                a.call(None, op, dict(args, path=fifo), {})
+        self.assertTrue(stat.S_ISFIFO(os.stat(fifo).st_mode))
+        self.assertFalse([n for n in os.listdir(self.files) if n.startswith(".fatllm")])
+
+    @unittest.skipUnless(os.geteuid() == 0, "needs root")
+    def test_owner_and_special_bits_stay(self):
+        path = os.path.join(self.files, "tool")
+        with open(path, "w") as f:
+            f.write("old")
+        os.chown(path, 1234, 1234)
+        os.chmod(path, 0o4755)
+        self.assertEqual(self.c.call("/file?path=" + quote(path), b"new", "PUT")[0], 200)
+        st = os.stat(path)
+        self.assertEqual((st.st_uid, st.st_gid, st.st_mode & 0o7777), (1234, 1234, 0o4755))
+
+    def test_names_that_are_not_utf8(self):
+        name = b"caf\xe9.txt"
+        with open(os.path.join(self.files.encode(), name), "wb") as f:
+            f.write(b"old name")
+        url = "/file?path=" + quote(self.files) + "/caf%E9.txt"
+        self.assertEqual(self.c.call(url)[::2], (200, b"old name"))
+        self.assertEqual(self.c.call(url, b"changed", "PUT")[0], 200)
+        with open(os.path.join(self.files.encode(), name), "rb") as f:
+            self.assertEqual(f.read(), b"changed")
+        code, _, body = self.c.call("/file?json=1&path=" + quote(self.files))
+        self.assertIn("caf\udce9.txt", [e["name"] for e in json.loads(body)["entries"]])
+        self.assertEqual(self.c.call("/file?path=" + quote(self.files))[0], 200)
+        self.assertIn(b"caf", self.c.call("/run", ("ls " + self.files).encode(), "POST")[2])
+
+    def test_a_file_replaced_during_the_download_is_not_mixed(self):
+        path = os.path.join(self.files, "swap.bin")
+        size = 40 << 20
+        for name, c in ((path, b"A"), (path + ".new", b"B")):
+            with open(name, "wb") as f:
+                f.write(c * size)
+        s = socket.create_connection(("127.0.0.1", self.port), 20)
+        s.sendall(("GET /%s/file?path=%s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" % (
+            TOKEN, quote(path))).encode())
+        data = s.recv(65536)
+        os.replace(path + ".new", path)
+        while True:
+            d = s.recv(1 << 20)
+            if not d:
+                break
+            data += d
+        s.close()
+        body = data.split(b"\r\n\r\n", 1)[1]
+        self.assertNotIn(b"B", body)
+        self.assertLess(len(body), size)            # cut: the client sees that and asks again
+
+    def test_half_uploads_of_a_killed_agent_are_removed(self):
+        path = os.path.join(self.files, "never.bin")
+        s = socket.create_connection(("127.0.0.1", self.port), 20)
+        s.sendall(("PUT /%s/file?path=%s HTTP/1.1\r\nHost: x\r\nContent-Length: 50000000\r\n\r\n" % (
+            TOKEN, quote(path))).encode() + b"x" * 300000)
+
+        def halves():
+            return [n for n in os.listdir(self.files) if n.startswith(".fatllm-")]
+        self.assertTrue(wait_until(halves, 10))
+        self.restart(hard=True)
+        s.close()
+        self.assertTrue(wait_until(lambda: not halves(), 10), halves())
+
     def test_clear_answers_to_impossible_uploads(self):
         for path in (self.files, "/proc/version/x", "/proc/nope"):
             code, _, body = self.c.call("/file?path=" + quote(path), b"data", "PUT")
@@ -293,8 +484,39 @@ class FileTest(HubCase):
                 data += d
         for text in ("POST /KEY/run HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n",
                      "POST /KEY/run HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+                     "POST /KEY/run HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n-5\r\nabc\r\n0\r\n\r\n",
+                     "POST /KEY/run HTTP/1.1\r\nHost: x\r\nContent-Length: -5\r\n\r\n",
                      "POST /KEY/run HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\nshort"):
             self.assertIn(b" 400 ", raw(text).split(b"\r\n")[0])
+
+
+class ConnectionTest(unittest.TestCase):
+    def test_one_client_cannot_take_every_connection(self):
+        a = load_agent("fatllm_agent_conn")
+        srv = a.Server.__new__(a.Server)
+        srv.clients = {}
+        for _ in range(a.MAX_FROM_ONE):
+            self.assertTrue(srv.enter("198.51.100.7"))
+        self.assertFalse(srv.enter("198.51.100.7"))
+        self.assertTrue(srv.enter("203.0.113.9"))
+        srv.leave("198.51.100.7")
+        self.assertTrue(srv.enter("198.51.100.7"))
+        for ip, n in list(srv.clients.items()):
+            for _ in range(n):
+                srv.leave(ip)
+        self.assertEqual(srv.clients, {})
+
+    def test_start_does_not_ask_dns(self):
+        a = load_agent("fatllm_agent_bind")
+        old, asked = socket.getfqdn, []
+        socket.getfqdn = lambda *x: asked.append(x) or "x"
+        try:
+            srv = a.Server(("127.0.0.1", 0), a.Handler)
+            self.assertEqual(srv.server_port, srv.server_address[1])
+            srv.server_close()
+        finally:
+            socket.getfqdn = old
+        self.assertEqual(asked, [])
 
 
 class KeysFileTest(HubCase):
@@ -512,6 +734,127 @@ class SrvTest(HubCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_it_finds_its_way_back(self):
+        """The by-name address was in use; now only the one in the key answers (and the other way round).
+        The hub also tells its other address itself, whatever port or name that has."""
+        tmp = tempfile.mkdtemp()
+        proc = None
+        try:
+            crt, key = make_cert(tmp, "10.9.8.7")
+            named = os.path.join(tmp, "named")
+            os.makedirs(named)
+            crt2, key2 = make_cert(named, "my.example.org")
+            port = free_port()
+            by_ip = TlsFront(crt, key, port, tls_up=False)
+            by_name = TlsFront(crt2, key2, port, tls_up=False)
+            plain = "https://10.9.8.7:9555"
+            keys = os.path.join(tmp, "keys.json")
+            write_keys(keys)
+            proc = start_agent(dict(os.environ, FATLLM_ROLE="hub", FATLLM_LOCAL_PORT=str(port), FATLLM_KEYS=keys,
+                                    FATLLM_LISTEN="127.0.0.1", FATLLM_STATE_DIR=os.path.join(tmp, "state"),
+                                    FATLLM_LOG_DIR=os.path.join(tmp, "log"), FATLLM_MODE="direct",
+                                    FATLLM_PUBLIC_URL=plain, FATLLM_NAME_URL="https://my.example.org"))
+            c = Client("http://127.0.0.1:%d/%s" % (port, TOKEN))
+            self.assertTrue(wait_until(lambda: c.call("/info")[0] == 200))
+            self.assertEqual(c.call("/info")[1].get("X-Fatllm-Also"), "https://my.example.org")
+            home = os.path.join(tmp, "home")
+            os.makedirs(home)
+            both = os.path.join(tmp, "ca.pem")
+            with open(both, "w") as f:
+                for x in (crt, crt2):
+                    with open(x) as g:
+                        f.write(g.read())
+
+            def ways(ip_works, name_works):
+                with open(os.path.join(home, ".curlrc"), "w") as f:
+                    f.write('connect-to = "10.9.8.7:9555:127.0.0.1:%d"\nconnect-to = "my.example.org:443:127.0.0.1:%d"\n' % (
+                        by_ip.port if ip_works else free_port(), by_name.port if name_works else free_port()))
+            env = {"CURL_CA_BUNDLE": both, "SRV_TRIES": "1"}
+            k = plain + "/" + TOKEN
+            ways(True, True)
+            rc, _, err = self.srv("key", k, home=home, key=None, env=env)
+            self.assertEqual(rc, 0, err)
+            ways(False, True)
+            rc, out, err = self.srv("exit 5", home=home, key=None, env=env)
+            self.assertEqual(rc, 5, err)
+            self.assertIn("using https://my.example.org", err)
+            with open(os.path.join(home, ".fatllm-key")) as f:
+                self.assertEqual(f.read().strip(), k)                   # the key stays as it was given
+            self.assertEqual(self.srv("exit 6", home=home, key=None, env=env)[::2], (6, ""))
+            ways(True, False)
+            rc, out, err = self.srv("exit 7", home=home, key=None, env=env)
+            self.assertEqual(rc, 7, err)
+            self.assertIn("using " + plain, err)
+            self.assertFalse(os.path.exists(os.path.join(home, ".fatllm-key-way")))
+            self.assertEqual(self.srv("exit 8", home=home, key=None, env=env)[::2], (8, ""))
+            ways(False, False)
+            t = time.time()
+            self.assertEqual(self.srv("true", home=home, key=None, env=env)[0], 2)
+            self.assertLess(time.time() - t, 15)
+        finally:
+            if proc:
+                proc.terminate()
+                proc.wait(5)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_odd_file_names(self):
+        box = os.path.join(self.files, "odd")
+        os.makedirs(box)
+        for name in ("a[1].txt", "b{x,y}.txt", "-", "فایل من.txt", "q?&=#%.txt", 'say "hi".txt'):
+            with open(os.path.join(self.files, name), "w") as f:
+                f.write(name)
+            rc, _, err = self.srv("put", name, os.path.join(box, name))
+            self.assertEqual(rc, 0, (name, err))
+            with open(os.path.join(box, name)) as f:
+                self.assertEqual(f.read(), name)
+            rc, out, err = self.srv("get", os.path.join(box, name), "-")
+            self.assertEqual((rc, out.decode()), (0, name), err)
+            os.unlink(os.path.join(self.files, name))
+        shutil.rmtree(box)
+
+    def test_the_key_is_not_in_the_process_list(self):
+        env = dict(os.environ, HOME=self.files, NO_PROXY="*", no_proxy="*", FATLLM_KEY=self.c.base)
+        p = subprocess.Popen([SRV, "sleep 2"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        seen = b""
+        while p.poll() is None:
+            for pid in [x for x in os.listdir("/proc") if x.isdigit()]:
+                try:
+                    with open("/proc/%s/cmdline" % pid, "rb") as f:
+                        line = f.read()
+                except OSError:
+                    continue
+                if line.startswith((b"curl", b"/usr/bin/curl")):
+                    seen += line
+            time.sleep(0.05)
+        self.assertIn(b"curl", seen)
+        self.assertNotIn(TOKEN.encode(), seen)
+
+    def test_key_from_stdin(self):
+        home = os.path.join(self.files, "home-stdin")
+        os.makedirs(home)
+        rc, out, err = self.srv("key", "-", stdin=("FATLLM key: %s\n" % self.c.base).encode(), home=home, key=None)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn(TOKEN.encode(), out)
+        self.assertEqual(self.srv("exit 3", home=home, key=None)[0], 3)
+
+    def test_session_hook_ends_in_time(self):
+        hook = os.path.join(os.path.dirname(SRV), ".claude", "session-start.sh")
+        hole = socket.socket()              # takes the connection and never answers
+        hole.bind(("127.0.0.1", 0))
+        hole.listen(8)
+        try:
+            for key, words in ((self.c.base, "connected to the owner's hub"),
+                               ("http://127.0.0.1:%d/%s" % (hole.getsockname()[1], TOKEN), "did not answer")):
+                t = time.time()
+                p = subprocess.run(["bash", hook], stdout=subprocess.PIPE, timeout=58, env=dict(
+                    os.environ, HOME=self.files, NO_PROXY="*", no_proxy="*", FATLLM_KEY=key, FATLLM_HOOK_SECONDS="6"))
+                self.assertEqual(p.returncode, 0)
+                self.assertIn(words, p.stdout.decode())
+                self.assertNotIn(TOKEN.encode(), p.stdout)
+                self.assertLess(time.time() - t, 12)
+        finally:
+            hole.close()
+
     def test_client_with_the_key_built_in(self):
         _, _, body = self.c.call("/srv")
         path = os.path.join(self.files, "srv-baked")
@@ -575,6 +918,16 @@ delete) sed -i "\\#^$3 #d" $S ;; esac""")
         self.assertEqual(self.a.firewall(9001), [("ufw", "open")])
         self.a.firewall_close({9001})
         self.assertNotIn("delete", self.calls())
+
+    def test_a_narrower_rule_of_the_owner_stays(self):
+        self.fake("ufw", 'case "$1" in status) printf "Status: active\n\n9001/tcp  ALLOW  203.0.113.5\n" ;; esac')
+        self.assertEqual(self.a.firewall(9001), [("ufw", "limited")])
+        self.assertNotIn("ufw allow", self.calls())
+        self.fake("ufw", "exit 1")
+        self.fake("iptables", """[ "$1" = -S ] || exit 1; echo "-P INPUT DROP"
+echo "-A INPUT -s 203.0.113.5/32 -p tcp -m tcp --dport 9001 -j ACCEPT" """)
+        self.assertEqual(self.a.firewall(9001), [("iptables", "limited")])
+        self.assertNotIn("iptables -I", self.calls())
 
     def test_firewalld(self):
         self.fake("firewall-cmd", """case "$*" in
@@ -698,6 +1051,51 @@ class TlsFront(object):
             pass
 
 
+class SlowLine:
+    """Forwards connections; what the hub sends goes through at `rate` bytes a second."""
+
+    def __init__(self, target, rate):
+        self.target, self.rate, self.next = target, rate, 0
+        self.lock = threading.Lock()
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(32)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+                up = socket.socket()
+                up.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+                up.connect(("127.0.0.1", self.target))
+            except OSError:
+                return
+            threading.Thread(target=self.pipe, args=(c, up, 0), daemon=True).start()
+            threading.Thread(target=self.pipe, args=(up, c, self.rate), daemon=True).start()
+
+    def pipe(self, a, b, rate):
+        try:
+            while True:
+                d = a.recv(16384)
+                if not d:
+                    break
+                if rate:
+                    with self.lock:
+                        at = max(self.next, time.time())
+                        self.next = at + len(d) / float(rate)
+                    time.sleep(max(0, at - time.time()))
+                b.sendall(d)
+        except OSError:
+            pass
+        for s in (a, b):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
 @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
 class NodeTroubleTest(unittest.TestCase):
     def setUp(self):
@@ -774,6 +1172,99 @@ class NodeTroubleTest(unittest.TestCase):
 
     def online(self):
         return bool(self.node().get("online"))
+
+    def test_upload_over_a_slow_line(self):
+        """Nothing is heard from the node while a big answer is on its way to it: it is not offline then."""
+        self.start_hub()
+        self.join()
+        line = SlowLine(self.port, 200000)
+        self.start(dict(self.node_env, FATLLM_HUB="https://127.0.0.1:%d" % line.port))
+        self.assertTrue(wait_until(self.online))
+        data, dest = os.urandom(1500000), os.path.join(self.tmp, "over-slow")
+        seen = []
+        up = threading.Thread(target=lambda: seen.append(self.c.call(
+            "/file?on=iran&path=" + quote(dest), data, "PUT", timeout=60)))
+        up.start()
+        offline = 0
+        while up.is_alive():
+            offline += not self.online()
+            time.sleep(0.3)
+        self.assertEqual(seen[0][0], 200, seen[0][2])
+        self.assertEqual(offline, 0)
+        with open(dest, "rb") as f:
+            self.assertTrue(f.read() == data)
+
+    def test_two_machines_with_one_key(self):
+        """A server's disk was copied: the copy comes with the same name and key."""
+        self.start_hub()
+        self.join()
+        a = self.start(self.node_env)
+        self.assertTrue(wait_until(self.online))
+        twin = dict(self.node_env, FATLLM_STATE_DIR=os.path.join(self.tmp, "twin"),
+                    FATLLM_LOG_DIR=os.path.join(self.tmp, "twin-log"))
+        b = self.start(twin)
+        self.assertTrue(wait_until(lambda: "another machine" in str(self.node().get("note")), 20), self.node())
+        pids = {self.c.call("/run?on=iran&raw=1", b"echo $FATLLM_STATE_DIR; grep -a PPid /proc/$PPID/status", "POST")[2]
+                for _ in range(8)}
+        self.assertEqual(len(pids), 1, pids)            # every command goes to the same one of the two
+        self.assertTrue(self.online())
+        # the one that is in use stops: the other takes over by itself
+        states = {}
+        for p, d in ((a, self.state), (b, twin["FATLLM_STATE_DIR"])):
+            with open(os.path.join(d, "node.json")) as f:
+                states[p] = json.load(f)
+        used = [p for p in states if states[p].get("connected")]
+        self.assertEqual(len(used), 1, states)
+        other = b if used[0] is a else a
+        self.assertIn("another machine", states[other]["error"])
+
+    def test_a_restart_is_not_a_second_machine(self):
+        self.start_hub()
+        self.join()
+        for _ in range(3):
+            p = self.start(self.node_env)
+            self.assertTrue(wait_until(lambda: self.c.call("/run?on=iran", b"true", "POST")[0] == 200))
+            p.terminate()
+            p.wait(5)
+        self.start(self.node_env)
+        self.assertTrue(wait_until(lambda: self.c.call("/run?on=iran", b"true", "POST")[0] == 200))
+        self.assertFalse(self.node().get("note"))
+
+    def test_what_a_failed_call_says(self):
+        """Whether the command may be running there decides what the agent does next."""
+        self.start_hub(FATLLM_NODE_ONLINE="3")
+        self.join()
+        p = self.start(self.node_env)
+        self.assertTrue(wait_until(self.online))
+        jid, got = "abcdef012345", []
+        t = threading.Thread(target=lambda: got.append(self.c.call(
+            "/run?on=iran&wait=20&id=" + jid, b"sleep 15", "POST", timeout=60)))
+        t.start()
+        self.assertTrue(wait_until(lambda: jid.encode() in self.c.call("/jobs?on=iran")[2]))
+        p.send_signal(signal.SIGSTOP)
+        t.join(30)
+        p.send_signal(signal.SIGCONT)
+        code, _, body = got[0]
+        self.assertEqual(code, 503, body)
+        self.assertIn(b"job " + jid.encode(), body)
+        self.assertIn(b"do not start it again", body)
+        entries = json.loads(self.c.call("/audit?json=1&on=iran")[2])["entries"]
+        self.assertEqual(len([e for e in entries if e.get("job") == jid]), 1)
+
+    def test_checkup_tries_all_ways_at_once(self):
+        a = load_agent("fatllm_agent_ways", FATLLM_ROLE="node", FATLLM_HUB=self.url, FATLLM_NODE_TOKEN="node_x",
+                       FATLLM_HUB_CA=self.crt, FATLLM_HUB_SNI="a.example", FATLLM_HUB_SNIS="b.example c.example d.example")
+        link = a.HubLink()
+        self.assertGreaterEqual(len(link.routes), 4)
+
+        def dead(route, timeout):
+            time.sleep(1)
+            raise OSError("no answer")
+        link.open = dead
+        t = time.time()
+        out = link.test()
+        self.assertLess(time.time() - t, 2.5)
+        self.assertEqual([e for _, e in out], ["no answer"] * len(link.routes))
 
     def test_blocked_port_goes_through_the_name_on_443(self):
         front_dir = os.path.join(self.tmp, "front")

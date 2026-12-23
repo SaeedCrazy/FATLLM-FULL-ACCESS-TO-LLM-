@@ -15,7 +15,8 @@
 #   --email ADDR      e-mail for the Let's Encrypt account (optional)
 #   --expire T        the main key stops working after T (30m, 12h, 7d)
 #   --new-key         make a new main key even if one exists
-#   --ip ADDR         this server's public IPv4, when it is not found right by itself
+#   --ip ADDR         this server's public IPv4, when it is not found right by itself; kept for
+#                     later runs (--ip auto: find it by itself again)
 #   --name            also serve it by name on 443 (https://fat.<ip>.sslip.io), through the Caddy that
 #                     runs here or our own when 443 is free; by default only an existing Caddy with an
 #                     import folder (Hamrah's /etc/caddy/hamrah.d) is used. Cloud AI agents reach only
@@ -91,7 +92,7 @@ NO_CERT="${NO_CERT:-0}"
   || die "--port needs a number (1-65535) or 'random'"
 [ -z "$DOMAIN" ] || host_ok "$DOMAIN" || die "--domain needs a name such as ai.example.com"
 [ -z "$NAME_HOST_ARG" ] || host_ok "$NAME_HOST_ARG" || die "--name-host needs a name such as ai.example.com"
-[ -z "$IP_ARG" ] || [[ "$IP_ARG" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--ip needs an IPv4 address"
+[ -z "$IP_ARG" ] || [ "$IP_ARG" = auto ] || [[ "$IP_ARG" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--ip needs an IPv4 address (or auto)"
 
 # ------------------------------------------------------------------ look
 SRC=""
@@ -106,30 +107,6 @@ if command -v flock >/dev/null 2>&1; then
     flock -w 300 9 || die "another FATLLM install or update is still running here"
   fi
 fi
-# All files from one moment: the repository as one archive; else file by file (raw, then a mirror).
-REPO=SaeedCrazy/FATLLM-FULL-ACCESS-TO-LLM-
-if [ -z "$SRC" ] && [ -z "${FATLLM_RAW:-}" ] && command -v tar >/dev/null 2>&1; then
-  mkdir -p "$TMP/src"
-  if curl -fsSL --retry 2 --connect-timeout 15 --max-time 120 "https://github.com/$REPO/archive/HEAD.tar.gz" -o "$TMP/src.tgz" 2>/dev/null \
-      && tar -xzf "$TMP/src.tgz" -C "$TMP/src" --strip-components=1 2>/dev/null && [ -s "$TMP/src/server/agent.py" ]; then
-    SRC="$TMP/src"
-  fi
-fi
-fetch() {  # repo path -> local file
-  if [ -n "$SRC" ]; then cp "$SRC/$1" "$2"; return; fi
-  curl -fsSL --retry 3 --connect-timeout 15 --max-time 90 "$RAW/$1" -o "$2" 2>/dev/null && return 0
-  [ -n "${FATLLM_RAW:-}" ] || curl -fsSL --retry 2 --connect-timeout 15 --max-time 90 \
-    "https://cdn.jsdelivr.net/gh/$REPO@main/$1" -o "$2" 2>/dev/null && return 0
-  die "download failed: $RAW/$1 (does this server reach github.com?)"
-}
-if fetch server/ui.sh "$TMP/ui.sh" 2>/dev/null && bash -n "$TMP/ui.sh" 2>/dev/null; then
-  # shellcheck source=server/ui.sh
-  . "$TMP/ui.sh"
-  ui_init
-  ui_logo "installer · server access for AI agents"
-fi
-
-# ------------------------------------------------------------------ checks
 command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] || die "this server has no systemd; FATLLM needs it"
 if [ -f "$CONF" ] && grep -q '^FATLLM_ROLE=node' "$CONF"; then
   hub="$(sed -n 's/^FATLLM_HUB=//p' "$CONF")"
@@ -153,22 +130,42 @@ pkg_install() {
   elif command -v zypper >/dev/null 2>&1; then zypper -q install -y "$@" >/dev/null
   else return 1; fi
 }
-
 NEED=""
-command -v curl >/dev/null 2>&1 || NEED="$NEED curl"
-command -v python3 >/dev/null 2>&1 || NEED="$NEED python3"
-command -v openssl >/dev/null 2>&1 || NEED="$NEED openssl"
-command -v tar >/dev/null 2>&1 || NEED="$NEED tar"
-os_pretty="$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '"' || true)"
-ok "System: ${os_pretty:-Linux} · $ARCH · $(uname -n)"
-if [ -n "$NEED" ]; then
+for c in curl python3 openssl tar; do command -v "$c" >/dev/null 2>&1 || NEED="$NEED $c"; done
+if [ -n "$NEED" ]; then       # before the first download: that needs curl
   say "Installing:$NEED"
   # shellcheck disable=SC2086
   pkg_install $NEED || die "could not install:$NEED (install them, then run this again)"
-  ok "Installed:$NEED"
 fi
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 6))' || die "python3 is older than 3.6"
 PY="$(command -v python3)"
+
+# All files from one moment: the repository as one archive; else file by file (raw, then a mirror).
+REPO=SaeedCrazy/FATLLM-FULL-ACCESS-TO-LLM-
+if [ -z "$SRC" ] && [ -z "${FATLLM_RAW:-}" ]; then
+  mkdir -p "$TMP/src"
+  if curl -fsSL --retry 2 --connect-timeout 15 --max-time 120 "https://github.com/$REPO/archive/HEAD.tar.gz" -o "$TMP/src.tgz" 2>/dev/null \
+      && tar -xzf "$TMP/src.tgz" -C "$TMP/src" --strip-components=1 2>/dev/null && [ -s "$TMP/src/server/agent.py" ]; then
+    SRC="$TMP/src"
+  fi
+fi
+fetch() {  # repo path -> local file
+  if [ -n "$SRC" ]; then cp "$SRC/$1" "$2"; return; fi
+  curl -fsSL --retry 3 --connect-timeout 15 --max-time 90 "$RAW/$1" -o "$2" 2>/dev/null && return 0
+  if [ -z "${FATLLM_RAW:-}" ] && curl -fsSL --retry 2 --connect-timeout 15 --max-time 90 \
+    "https://cdn.jsdelivr.net/gh/$REPO@main/$1" -o "$2" 2>/dev/null; then return 0; fi
+  die "download failed: $RAW/$1 (does this server reach github.com?)"
+}
+fetch server/ui.sh "$TMP/ui.sh"
+if bash -n "$TMP/ui.sh" 2>/dev/null; then
+  # shellcheck source=server/ui.sh
+  . "$TMP/ui.sh"
+  ui_init
+  ui_logo "installer · server access for AI agents"
+fi
+os_pretty="$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '"' || true)"
+ok "System: ${os_pretty:-Linux} · $ARCH · $(uname -n)"
+[ -z "$NEED" ] || ok "Installed:$NEED"
 
 # ------------------------------------------------------------------ files
 mkdir -p "$APP" "$CONF_DIR" "$STATE/jobs" "$LOGS"
@@ -177,7 +174,6 @@ fetch server/agent.py "$TMP/agent.py"
 fetch server/fatllm "$TMP/fatllm"
 fetch srv "$TMP/srv"
 fetch server/panel.html "$TMP/panel.html"
-[ -f "$TMP/ui.sh" ] || fetch server/ui.sh "$TMP/ui.sh"
 NEW_VERSION="$("$PY" -B "$TMP/agent.py" admin version 2>/dev/null)" || die "the downloaded agent does not run here; try again"
 bash -n "$TMP/fatllm" || die "downloaded fatllm script is broken; try again"
 grep -q '</html>' "$TMP/panel.html" || die "the downloaded panel is not complete; try again"
@@ -208,6 +204,10 @@ install -m 0644 "$TMP/panel.html" "$APP/panel.html"
 install -m 0644 "$TMP/ui.sh" "$APP/ui.sh"
 install -m 0755 "$TMP/fatllm" "$APP/fatllm"          # served to servers that join
 install -m 0755 "$TMP/fatllm" /usr/local/bin/fatllm
+# sudo on RHEL-like systems does not look in /usr/local/bin
+if [ ! -e /usr/bin/fatllm ] && grep -hs '^[[:space:]]*Defaults.*secure_path' /etc/sudoers | grep -qv /usr/local/bin; then
+  ln -s /usr/local/bin/fatllm /usr/bin/fatllm 2>/dev/null || true
+fi
 rm -f "$APP/cloudflared"
 if [ -n "$OLD_VERSION" ] && [ "$OLD_VERSION" != "$NEW_VERSION" ]; then ok "Version $OLD_VERSION -> $NEW_VERSION"
 else ok "Version $NEW_VERSION, command: fatllm"; fi
@@ -232,6 +232,9 @@ roll_back() {  # the new version does not start: put the old one back, as it was
   for f in "$PREV"/conf/*; do cp -p "$f" "$CONF_DIR/${f##*/}"; done
   for f in "$PREV"/units/*; do [ ! -f "$f" ] || cp -p "$f" "/etc/systemd/system/${f##*/}"; done
   [ ! -d "$PREV/tls" ] || cp -Rp "$PREV/tls/." "$STATE/tls/"
+  for f in $OPEN_PORTS; do      # a port that was opened for the new settings only
+    case " $OLD_OPEN $OLD_PORT " in *" $f "*) ;; *) FATLLM_STATE_DIR="$STATE" "$PY" "$TMP/agent.py" admin close-ports "$f" >/dev/null 2>&1 || true ;; esac
+  done
   systemctl daemon-reload
   systemctl restart fatllm || true
   [ ! -f "$PREV/units/fatllm-caddy.service" ] || systemctl enable --now fatllm-caddy >/dev/null 2>&1 || true
@@ -245,6 +248,7 @@ OLD_MODE="$(old FATLLM_MODE)" OLD_HOST="$(old FATLLM_HOST)" OLD_PORT="$(old FATL
 OLD_LOCAL="$(old FATLLM_LOCAL_PORT)" OLD_URL="$(old FATLLM_PUBLIC_URL)" OLD_EMAIL="$(old FATLLM_EMAIL)"
 OLD_TOKEN="$(old FATLLM_TOKEN)" OLD_EXPIRES="$(old FATLLM_EXPIRES)" HUB_NAME="$(old FATLLM_NAME)"
 OLD_NAME_URL="$(old FATLLM_NAME_URL)"
+IP_ARG="${IP_ARG:-$(old FATLLM_IP)}"; [ "$IP_ARG" != auto ] || IP_ARG=""      # the address the owner gave
 BYNAME="${BYNAME_ARG:-$(old FATLLM_BYNAME)}"; BYNAME="${BYNAME:-auto}"   # auto | on | off
 NAME_HOST="${NAME_HOST_ARG:-${FATLLM_NAME_HOST:-$(old FATLLM_NAME_HOST)}}"       # your own name for it, if any
 OLD_OPEN="$(old FATLLM_OPEN_PORTS | tr , " ")" OPEN_PORTS=""
@@ -286,12 +290,13 @@ ours_on() {  # is our own service the one listening on port $1?
   [ "$1" = "$OLD_PORT" ]
 }
 
-pick_port() {  # 9001, else a random free port in 9002-9999 (away from 80/443 and common panels)
+pick_port() {  # [random]: 9001, else a random free port in 9002-9999 (away from 80/443 and common panels)
   local p
-  if port_free 9001 || ours_on 9001; then echo 9001; return 0; fi
+  if [ -n "${1:-}" ]; then :        # asked for another one: not 9001 and not the present one
+  elif port_free 9001 || ours_on 9001; then echo 9001; return 0; fi
   for _ in $(seq 1 80); do
     p=$(( 9002 + RANDOM % 998 ))
-    port_free "$p" && { echo "$p"; return 0; }
+    [ "$p" != "$OLD_PORT" ] && port_free "$p" && { echo "$p"; return 0; }
   done
   return 1
 }
@@ -351,7 +356,7 @@ if [ -z "$IP" ] || is_private "$IP"; then
   [[ "$OLD_HOST" =~ ^[0-9.]+$ ]] && IP="$OLD_HOST"
 fi
 if [ "$PORT" = random ]; then
-  PUB_PORT="$(pick_port)" || die "no free port"
+  PUB_PORT="$(pick_port random)" || die "no free port"
 elif [ -n "$PORT" ]; then
   PUB_PORT="$PORT"
   port_free "$PUB_PORT" || ours_on "$PUB_PORT" || die "port $PUB_PORT is already in use; pick another or use --port random"
@@ -362,6 +367,8 @@ else
 fi
 
 # ------------------------------------------------------------------ units
+NAME_URL=""
+[ "$BYNAME" = off ] || NAME_URL="$OLD_NAME_URL"        # known from the start; setup_name looks again
 write_conf() {  # mode host public_url listen local_port cert key
   umask 077
   cat > "$CONF" <<EOF
@@ -377,6 +384,8 @@ FATLLM_LOCAL_PORT=$5
 FATLLM_TLS_CERT=$6
 FATLLM_TLS_KEY=$7
 FATLLM_EMAIL=$EMAIL
+FATLLM_IP=$IP_ARG
+FATLLM_NAME_URL=$NAME_URL
 FATLLM_BYNAME=$BYNAME
 FATLLM_NAME_HOST=$NAME_HOST
 FATLLM_OPEN_PORTS=$PUB_PORT
@@ -420,6 +429,7 @@ open_port() {  # in ufw, firewalld, iptables or nftables, whichever this server 
   while read -r how port state; do
     case "$state" in
       opened) ok "Firewall ($how): port $port open" ;;
+      limited) warn "Firewall ($how): you have a rule of your own for port $port; it stays as it is" ;;
       failed*) warn "Firewall ($how): could not open port $port (${state#failed: })" ;;
     esac
   done < <(FATLLM_STATE_DIR="$STATE" "$PY" "$APP/agent.py" admin open-ports "$1" 2>/dev/null || true)
@@ -582,7 +592,7 @@ EOF
   check_local || { warn "the agent did not start"; return 1; }
   open_port "$PUB_PORT"; [ "$http_ok" = 1 ] && open_port 80
   systemctl restart fatllm-caddy
-  for i in $(seq 1 60); do
+  for i in $(seq 1 "${FATLLM_CERT_TRIES:-60}"); do
     # any answer over a verified TLS connection proves the certificate (no key needed)
     code="$(curl -sS -o /dev/null -w '%{http_code}' --noproxy '*' --max-time 5 \
       --resolve "$host:$PUB_PORT:127.0.0.1" "$url/" 2>/dev/null || true)"
@@ -605,7 +615,6 @@ EOF
 # through a Caddy in front of it, with a public certificate. Servers that join keep the plain address.
 CADDY_MAIN=/etc/caddy/Caddyfile
 NAME_MARK="# FATLLM: written by install.sh"
-NAME_URL=""
 set_conf() { if grep -q "^$1=" "$CONF"; then sed -i "s|^$1=.*|$1=$2|" "$CONF"; else echo "$1=$2" >> "$CONF"; fi; }
 system_caddy() {
   local c
@@ -696,7 +705,8 @@ add_import() {  # an existing Caddy without an import folder (only for an explic
   return 1
 }
 setup_name() {
-  local host dir cb f code i wait="${FATLLM_NAME_WAIT:-90}"
+  local host dir cb f code i wait="${FATLLM_NAME_WAIT:-90}" had=0
+  NAME_URL=""
   if [ "$BYNAME" = off ]; then remove_name; return 0; fi
   if [ -n "$NAME_HOST" ]; then host="$NAME_HOST"
   elif [ -n "$IP" ] && ! is_private "$IP"; then host="fat.${IP//./-}.sslip.io"
@@ -708,14 +718,20 @@ setup_name() {
     f="$dir/fatllm.caddy"
     if [ -f "$f" ] && ! grep -q "^$NAME_MARK" "$f"; then warn "$f is not ours; left alone"; return 0; fi
     mkdir -p "$dir"
-    [ -f "$f" ] && cp -a "$f" "$f.prev"
-    name_site "$host" "$PUB_PORT" > "$f.new"; chmod 644 "$f.new"; mv -f "$f.new" "$f"
+    # (no copies next to it: a Caddyfile may import every file of the folder)
+    rm -f "$f.prev" "$f.new"
+    if [ -f "$f" ]; then cp -p "$f" "$TMP/name.prev"; had=1; fi
+    name_site "$host" "$PUB_PORT" > "$TMP/name.site"
+    install -m 0644 "$TMP/name.site" "$f"
     if ! "$cb" validate --config "$CADDY_MAIN" --adapter caddyfile >"$TMP/name-validate.log" 2>&1; then
-      if [ -f "$f.prev" ]; then mv -f "$f.prev" "$f"; else rm -f "$f"; fi
-      warn "Caddy refused the by-name site; nothing changed"
+      warn "Caddy refused the by-name site; nothing changed:"
+      tail -n 1 "$TMP/name-validate.log" | cut -c1-200 >&2 || true
+      if [ "$had" = 1 ]; then       # the one from before goes on working
+        cat "$TMP/name.prev" > "$f"; NAME_URL="$OLD_NAME_URL"
+        [ -z "$NAME_URL" ] || open_port 443
+      else rm -f "$f"; fi
       return 0
     fi
-    rm -f "$f.prev"
     reload_caddy || warn "Caddy did not reload; the by-name address waits for its next restart"
     open_port 443
   elif [ "$BYNAME" = on ]; then
@@ -738,7 +754,9 @@ setup_name() {
 
 if [ "$WANT_CERT" = 1 ]; then
   if ! setup_cert; then
-    [ -n "$DOMAIN" ] && die "the certificate for $DOMAIN did not work (see above). Fix its DNS/port 80, or install without --domain."
+    if [ -n "$DOMAIN" ] && [ "$OLD_MODE" = cert ] && roll_back; then
+      die "the certificate for $DOMAIN did not work (see above); the old address stays"
+    fi
     say "Using a self-signed certificate instead"
     setup_direct
   fi
@@ -748,7 +766,7 @@ fi
 if [ "$(old FATLLM_MODE)" = direct ]; then
   setup_name
 else
-  remove_name   # with a public certificate the hub already has a name
+  remove_name; NAME_URL=""      # with a public certificate the hub already has a name
 fi
 set_conf FATLLM_NAME_URL "$NAME_URL"
 set_conf FATLLM_OPEN_PORTS "${OPEN_PORTS// /,}"      # (the file is also read by a shell: no spaces)
@@ -783,11 +801,17 @@ fi
 echo
 save_src
 ui_box "$G" "FATLLM is ready"
-fatllm key
+/usr/local/bin/fatllm key
 port_now="$(sed -n 's/^FATLLM_PORT=//p' "$CONF")"
 note "Not reachable? Open TCP port $port_now in"
 note "your provider's panel. Anything wrong:"
 note "  fatllm doctor"
 note "Connect another server (e.g. in Iran):"
 note "  fatllm add-server iran"
+if [ -n "$DOMAIN" ] && [ "$(old FATLLM_MODE)" = direct ]; then
+  warn "The certificate for $DOMAIN did not work"
+  warn "(see above): this server is reached by its IP."
+  warn "Fix the domain's DNS and port 80, then:"
+  warn "  fatllm mode cert --domain $DOMAIN"
+fi
 echo

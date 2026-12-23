@@ -53,23 +53,24 @@ def free_port():
 class InstallTest(unittest.TestCase):
     def setUp(self):
         self.sb = tempfile.mkdtemp()
-        for d in ("bin", "run", "etc/systemd/system", "usr/local/bin", "systemd-run"):
+        for d in ("bin", "run", "etc/systemd/system", "usr/local/bin", "usr/bin", "systemd-run"):
             os.makedirs(os.path.join(self.sb, d))
         with open(os.path.join(ROOT, "install.sh")) as f:
             script = f.read()
         sb = self.sb
         for path in ("/opt/fatllm", "/etc/fatllm", "/var/lib/fatllm", "/var/log/fatllm", "/etc/systemd/system",
-                     "/usr/local/bin/fatllm", "/etc/caddy"):
+                     "/usr/local/bin/fatllm", "/usr/bin/fatllm", "/etc/caddy"):
             script = script.replace(path, sb + path)
         script = script.replace("/run/systemd/system", sb + "/systemd-run")
         # this machine stands in for the server: its "public" address is 127.0.0.1, and it is root
         script = script.replace('IP="$(public_ip || true)"', "IP=127.0.0.1")
         script = script.replace('if [ -z "$IP" ] || is_private "$IP"; then', 'if [ -z "$IP" ]; then')
         script = script.replace('if [ "$(id -u)" != 0 ]; then', "if false; then")
-        script = re.sub(r"(?m)^fatllm key$", 'FATLLM_CONF="$CONF" FATLLM_APP="$APP" %s/usr/local/bin/fatllm key' % sb,
-                        script)
+        line = "\n%s/usr/local/bin/fatllm key\n" % sb
+        self.assertIn(line, script)
+        script = script.replace(line, '\nFATLLM_CONF="$CONF" FATLLM_APP="$APP"' + " " + line[1:])
         left = re.findall(r"(?<!%s)(?:/opt/fatllm|/etc/fatllm|/var/lib/fatllm|/var/log/fatllm|/etc/systemd/system|"
-                          r"/usr/local/bin/fatllm|/run/systemd/system|/etc/caddy)" % re.escape(sb), script)
+                          r"/usr/local/bin/fatllm|/usr/bin/fatllm|/run/systemd/system|/etc/caddy)" % re.escape(sb), script)
         self.assertEqual(left, [], "the installer copy still names a system path")
         self.installer = os.path.join(sb, "install.sh")
         with open(self.installer, "w") as f:
@@ -203,6 +204,70 @@ allow) echo "$2  ALLOW  Anywhere" >> %s ;; delete) sed -i "\\#^$3 #d" %s ;; esac
         self.assertIn("download failed", out)
         self.assertTrue(self.key_works(re.sub(r":\d+/", ":%d/" % port, key)))
 
+    def test_what_the_owner_chose_is_kept(self):
+        rc, out = self.install("--port", str(free_port()), "--ip", "127.0.0.1")
+        self.assertEqual(rc, 0, out)
+        first = self.settings()
+        rc, out = self.install("--port", "random")
+        self.assertEqual(rc, 0, out)
+        now = self.settings()
+        self.assertEqual(now["FATLLM_IP"], "127.0.0.1")
+        self.assertNotIn(now["FATLLM_PORT"], (first["FATLLM_PORT"], "9001"))
+        rc, out = self.install("--port", "random")               # again: another one again
+        self.assertEqual(rc, 0, out)
+        self.assertNotEqual(self.settings()["FATLLM_PORT"], now["FATLLM_PORT"])
+        rc, out = self.install("--ip", "auto")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.settings()["FATLLM_IP"], "")
+
+    def test_a_domain_that_does_not_work_leaves_a_working_hub(self):
+        fake = os.path.join(self.sb, "bin", "caddy")              # starts, but never gets a certificate
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\ncase \"$1\" in run) exec sleep 60 ;; esac\nexit 0\n")
+        os.chmod(fake, 0o755)
+        self.env["FATLLM_CERT_TRIES"] = "1"
+        port = str(free_port())
+        rc, out = self.install("--port", port, "--domain", "ai.example.test")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("The certificate for ai.example.test did not work", out)
+        self.assertEqual(self.settings()["FATLLM_MODE"], "direct")
+        self.assertTrue(self.key_works(self.key_line(out)))
+        # a hub that has a working certificate stays exactly as it is
+        with open(self.conf) as f:
+            text = f.read()
+        with open(self.conf, "w") as f:
+            f.write(text.replace("FATLLM_MODE=direct", "FATLLM_MODE=cert"))
+        before = self.settings()
+        rc, out = self.install("--domain", "other.example.test")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("the old address stays", out)
+        self.assertEqual(self.settings(), before)
+        self.assertTrue(self.key_works("https://127.0.0.1:%s/%s" % (port, self.key_line(self.cli("key")[1]).rsplit("/", 1)[1])))
+
+    def test_nothing_to_download_and_no_curl(self):
+        self.env["FATLLM_RAW"] = "file:///nowhere"
+        rc, out = self.install()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("download failed", out)
+        self.assertFalse(os.path.exists(self.conf))
+        # a server without curl: the package manager is asked before the first download
+        tools = os.path.join(self.sb, "tools")
+        os.makedirs(tools)
+        for d in ("/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+            for name in os.listdir(d) if os.path.isdir(d) else ():
+                if name != "curl" and not os.path.lexists(os.path.join(tools, name)):
+                    os.symlink(os.path.join(d, name), os.path.join(tools, name))
+        apt = os.path.join(self.sb, "bin", "apt-get")
+        with open(apt, "w") as f:
+            f.write("#!/bin/bash\necho \"$*\" >> %s/apt.log\n[ \"$1\" != install ] || ln -sf %s %s/curl\n"
+                    % (self.sb, shutil.which("curl"), tools))
+        os.chmod(apt, 0o755)
+        self.env.update(PATH=self.sb + "/bin:" + tools, FATLLM_RAW="file://" + ROOT)
+        rc, out = self.install("--port", str(free_port()))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Installed: curl", out)
+        self.assertTrue(self.key_works(self.key_line(out)))
+
     def test_backup_and_restore(self):
         rc, out = self.install("--port", str(free_port()))
         self.assertEqual(rc, 0, out)
@@ -265,6 +330,10 @@ allow) echo "$2  ALLOW  Anywhere" >> %s ;; delete) sed -i "\\#^$3 #d" %s ;; esac
         self.env.update(FATLLM_CADDY=fake, FATLLM_NAME_TEST="1", FATLLM_NAME_WAIT="1")
         return os.path.join(cdir, "hamrah.d", "fatllm.caddy")
 
+    def hamrah_refuses(self):
+        with open(self.env["FATLLM_CADDY"], "w") as f:
+            f.write("#!/bin/sh\n[ \"$1\" != validate ] || { echo no good; exit 1; }\n")
+
     def test_by_name_through_an_existing_caddy(self):
         site = self.hamrah_caddy()
         port = free_port()
@@ -281,6 +350,27 @@ allow) echo "$2  ALLOW  Anywhere" >> %s ;; delete) sed -i "\\#^$3 #d" %s ;; esac
         self.assertRegex(out, r"FATLLM key: https://fat\.127-0-0-1\.sslip\.io/fat_")   # the agent key is by name
         self.assertIn("FROM IRAN", out)                                                    # the plain one still shown
         self.assertTrue(self.key_works("https://127.0.0.1:%d/%s" % (port, self.key_line(out).rsplit("/", 1)[1])))
+        # again, with a Caddyfile that imports every file of the folder, and with a site Caddy refuses
+        cfile = os.path.join(self.sb, "etc", "caddy", "Caddyfile")
+        with open(cfile) as f:
+            text = f.read().replace("hamrah.d/*.caddy", "hamrah.d/*")
+        with open(cfile, "w") as f:
+            f.write(text)
+        with open(self.env["FATLLM_CADDY"], "w") as f:       # refuses a folder with anything else in it
+            f.write("#!/bin/sh\n[ \"$1\" != validate ] || [ \"$(ls %s)\" = fatllm.caddy ]\n" % os.path.dirname(site))
+        rc, out = self.install()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("refused", out)
+        self.assertEqual(self.settings()["FATLLM_NAME_URL"], "https://fat.127-0-0-1.sslip.io")
+        self.hamrah_refuses()
+        with open(site) as f:
+            text = f.read()
+        rc, out = self.install()
+        self.assertIn("Caddy refused the by-name site", out)
+        self.assertEqual(self.settings()["FATLLM_NAME_URL"], "https://fat.127-0-0-1.sslip.io")
+        self.assertEqual(self.settings()["FATLLM_OPEN_PORTS"], "%d,443" % port)
+        with open(site) as f:
+            self.assertEqual(f.read(), text)
         rc, out = self.install("--no-name")                     # and it goes away cleanly
         self.assertEqual(rc, 0, out)
         self.assertFalse(os.path.exists(site))

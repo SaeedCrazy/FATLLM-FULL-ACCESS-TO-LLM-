@@ -587,7 +587,8 @@ uninstall_local() {
   rm -f /etc/systemd/system/fatllm.service /etc/systemd/system/fatllm-caddy.service \
     /etc/systemd/system/fatllm-name.service
   systemctl daemon-reload
-  rm -rf /opt/fatllm /etc/fatllm /var/lib/fatllm /var/log/fatllm
+  rm -rf /opt/fatllm /etc/fatllm /var/lib/fatllm /var/log/fatllm /run/fatllm-jobs
+  [ ! -L /usr/bin/fatllm ] || rm -f /usr/bin/fatllm
   rm -f /usr/local/bin/fatllm /usr/local/bin/fatllm.old
   ok "FATLLM removed from this server."
 }

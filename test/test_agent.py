@@ -40,7 +40,7 @@ def make_cert(tmp, cn="127.0.0.1"):
     crt, key, cfg = (os.path.join(tmp, n) for n in ("cert.pem", "key.pem", "o.cnf"))
     with open(cfg, "w") as f:
         f.write("[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n[dn]\nCN=%s\n"
-                "[v3]\nsubjectAltName=DNS:localhost,IP:127.0.0.1%s\n" % (cn, "" if cn[0].isdigit() else ",DNS:" + cn))
+                "[v3]\nsubjectAltName=DNS:localhost,IP:127.0.0.1%s\n" % (cn, (",IP:" if cn[0].isdigit() else ",DNS:") + cn))
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", crt,
                     "-days", "30", "-config", cfg], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return crt, key

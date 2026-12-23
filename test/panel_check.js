@@ -188,11 +188,73 @@ const bad = (m) => { problems.push(m); };
     for (const v of ["home", "term", "files", "activity", "settings"]) { await tab(p, v); await p.waitForTimeout(500); await audit(p, "desktop " + v); await shot(p, "desk-" + v); }
     await p.context().close();
   };
+  // the right server, whatever happens in between (answers of the hub are changed on the way here)
+  const mixups = async () => {
+    const p = await open(KEY, "light", 390), D = DIR + "/mix", sent = [];
+    fs.mkdirSync(D); fs.writeFileSync(D + "/a.conf", "one\n");
+    let hide = "", offline = "", block = false;
+    const onOf = (u) => new URL(u).searchParams.get("on") || "main";
+    await p.route(/\/servers\?/, async (r) => {
+      if (block) return r.abort();
+      const res = await r.fetch(), d = await res.json();
+      d.servers = d.servers.filter((s) => s.name !== hide).map((s) => s.name === offline || (offline && s.name === "old-one") ? Object.assign(s, { online: false }) : s);
+      await r.fulfill({ response: res, json: d });
+    });
+    const again = () => p.evaluate(() => loadServers());
+    await step("restart one server only", async () => {
+      await p.route(/\/run(\?|$)/, (r) => { sent.push(onOf(r.request().url()) + " " + JSON.parse(r.request().postData()).cmd);
+        r.fulfill({ json: { job: "aabbccdd", done: true, exit_code: 0, output: "", next_offset: 0, seconds: 0 } }); });
+      await p.evaluate(() => selectServer("iran")); await tab(p, "term"); await p.check("#t-all");
+      if (!/همه/.test(await text(p, "#t-on"))) bad("the prompt does not say that it is for every server");
+      await tab(p, "home"); await p.locator("#actions .danger").click(); await p.locator(".sheet .btn.danger").click(); await p.waitForTimeout(500);
+      if (sent.join("|") !== "iran systemctl reboot") bad("restart went to: " + sent.join("|"));
+      sent.length = 0; offline = "iran"; await again();              // the others are gone: the hidden tick must not count
+      await p.fill("#t-cmd", "touch x"); await p.click("#t-run"); await p.waitForTimeout(400);
+      if (sent.join("|") !== "iran touch x") bad("typed at iran, went to: " + sent.join("|"));
+      sent.length = 0; offline = ""; hide = "iran"; await p.fill("#t-cmd", "touch y"); await again();
+      await p.click("#t-run"); await p.locator(".sheet .btn", { hasText: "انصراف" }).click(); await p.waitForTimeout(200);
+      if (sent.length) bad("ran on another server without asking: " + sent.join("|"));
+      hide = ""; await again(); await p.fill("#t-cmd", ""); await p.unroute(/\/run(\?|$)/);
+    });
+    await step("a file stays with its server", async () => {
+      await p.evaluate(() => selectServer("iran")); await tab(p, "files"); await p.fill("#f-path", D); await p.click("#f-go");
+      await p.route(/\/file\?/, async (r) => {
+        if (r.request().method() !== "PUT") return r.continue();
+        sent.push(onOf(r.request().url())); await new Promise((ok) => setTimeout(ok, 400)); r.continue();
+      });
+      const row = (n) => p.locator("#f-list .item", { hasText: n });
+      await row("a.conf").waitFor(); sent.length = 0;
+      await p.setInputFiles("#f-file", ["1", "2", "3"].map((n) => ({ name: n + ".txt", mimeType: "text/plain", buffer: Buffer.from(n) })));
+      await p.waitForTimeout(150); await p.evaluate(() => selectServer("main"));
+      await p.waitForFunction(() => document.querySelector("#f-prog").hidden, null, { timeout: 10000 });
+      if (sent.join() !== "iran,iran,iran") bad("one upload went to: " + sent.join());
+      await p.evaluate(() => selectServer("iran")); await p.waitForTimeout(400); await p.fill("#f-path", D); await p.click("#f-go"); await row("a.conf").click();
+      await p.locator(".sheet .btn", { hasText: "ویرایش" }).click(); await p.fill(".sheet textarea", "two\n");
+      sent.length = 0; hide = "iran"; await again(); await p.locator(".sheet .btn", { hasText: "ذخیره" }).click(); await p.waitForTimeout(900);
+      if (sent.join() !== "iran") bad("the edit went to: " + sent.join());
+      hide = ""; await again();
+    });
+    await step("numbers of the chosen server", async () => {
+      await p.route(/\/stats\?on=iran/, async (r) => { const res = await r.fetch(), d = await res.json(); d.hostname = "iranhost"; await new Promise((ok) => setTimeout(ok, 900)); await r.fulfill({ response: res, json: d }); });
+      await tab(p, "home"); await p.evaluate(() => selectServer("iran")); await p.waitForTimeout(150); await p.evaluate(() => selectServer("main")); await p.waitForTimeout(1500);
+      if (/iranhost/.test(await text(p, "#minis"))) bad("another server's numbers under the name " + await text(p, "#h-name"));
+    });
+    await step("a command outlives a long cut", async () => {
+      await tab(p, "term"); await p.fill("#t-cmd", "echo begin; sleep 2; echo end; exit 4"); await p.click("#t-run"); await p.waitForTimeout(500);
+      await p.evaluate(() => { const real = window.setTimeout; window.setTimeout = (f, ms, ...a) => real(f, Math.min(ms, 40), ...a); });   // hurry
+      await p.route(/\/job\//, (r) => r.abort());
+      await p.locator("#t-out .btn", { hasText: "دوباره بپرس" }).waitFor({ timeout: 15000 });
+      block = true; await p.reload(); await p.waitForTimeout(700);               // still cut off when the page opens again
+      await p.unroute(/\/job\//); block = false; await again();
+      await p.waitForFunction(() => /end[\s\S]*✗ exit 4/.test(document.querySelector("#t-out").innerText), null, { timeout: 10000 });
+    });
+    await p.context().close();
+  };
   const wrong = async () => {
     const ctx = await b.newContext({ ignoreHTTPSErrors: true }), p = await ctx.newPage(), r = await p.goto(KEY.slice(0, -4) + "zzzz/panel");
     if (r.status() !== 404) bad("a wrong key opens a page"); await ctx.close();
   };
-  await Promise.all([flow("dark"), flow("light"), readOnly(), desktop(), wrong()]);
+  await Promise.all([flow("dark"), flow("light"), readOnly(), desktop(), wrong(), mixups()]);
   await b.close();
   console.log(problems.length ? problems.join("\n") : "no problems");
   process.exit(problems.length ? 1 : 0);

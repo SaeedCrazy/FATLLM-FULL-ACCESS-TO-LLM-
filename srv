@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # srv: run commands on your servers through a FATLLM key.
 #
-#   srv key <KEY>                    save the key (in ~/.fatllm-key) and test it
+#   srv key <KEY>                    save the key (in ~/.fatllm-key) and test it ("srv key -": from stdin)
 #   srv '<command>'                  run a bash command as root on the hub, print output + [exit N]
 #   srv --on NAME '<command>'        run it on another server connected to the hub (-s NAME)
 #   srv --all '<command>'            run it on every online server at once (hub + connected)
@@ -27,6 +27,7 @@ BAKED_CERT=""
 KEY_FILE="${FATLLM_KEY_FILE:-$HOME/.fatllm-key}"
 CERT_FILE="${FATLLM_CERT_FILE:-$HOME/.fatllm-cert}"   # pinned self-signed certificate of the hub
 WAY_FILE="${KEY_FILE}-way"                            # which of the hub's two addresses works from here
+ALSO_FILE="${KEY_FILE}-also"                          # the hub's other address, as the hub told it
 
 die() { echo "srv: $*" >&2; exit 2; }
 command -v curl >/dev/null 2>&1 || die "srv needs curl; install it first (apt-get install -y curl)"
@@ -34,7 +35,8 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/srv.XXXXXX")" || die "could not make a tempor
 trap 'rm -rf "${WORK:?}"' EXIT
 
 # ---------------------------------------------------------------- key, address, certificate
-KEY="" TLS=() ON="" HTTP="" WHY="" TRIED_OTHER=0
+KEY="" GIVEN="" ALSO="" TLS=() ON="" HTTP="" WHY="" SWITCHED=0
+CONNECT="${SRV_CONNECT:-15}"     # seconds for a connection
 
 clean_key() {  # the key out of a pasted line ("FATLLM key: https://.../fat_...", maybe + /mcp)
   local k="$1"
@@ -62,7 +64,8 @@ get_key() {
   [ -n "$k" ] || k="$BAKED_KEY"
   [ -n "$k" ] || { [ -s "$KEY_FILE" ] && k="$(cat "$KEY_FILE")"; }
   [ -n "$k" ] || die "no key. Run: srv key '<the key from fatllm on your server>'"
-  k="$(clean_key "$k")"
+  k="$(clean_key "$k")"; GIVEN="$k"
+  if [ -s "$ALSO_FILE" ] && read -r from to < "$ALSO_FILE" && [ "$from" = "${k%/*}" ]; then ALSO="$to"; fi
   if [ -s "$WAY_FILE" ] && read -r from to < "$WAY_FILE" && [ "$from" = "${k%/*}" ] && [ -n "$to" ]; then
     k="$to/${k##*/}"
   fi
@@ -71,25 +74,32 @@ get_key() {
 
 other_address() {  # a hub answers at https://IP:9001 and, for the cloud, at https://fat.<ip>.sslip.io
   local h; h="$(key_host "$1")"
-  if [[ "$h" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "${h#127.}" = "$h" ]; then
+  if [ -n "$ALSO" ]; then printf '%s/%s' "$ALSO" "${1##*/}"
+  elif [[ "$h" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "${h#127.}" = "$h" ]; then
     printf 'https://fat.%s.sslip.io/%s' "${h//./-}" "${1##*/}"
   elif [[ "$h" =~ ^fat\.([0-9]+)-([0-9]+)-([0-9]+)-([0-9]+)\.sslip\.io$ ]]; then
     printf 'https://%s.%s.%s.%s:9001/%s' "${BASH_REMATCH[@]:1:4}" "${1##*/}"
   fi
 }
 
-curl_() { if [ "${#TLS[@]}" -gt 0 ]; then curl "${TLS[@]}" "$@"; else curl "$@"; fi; }
-answers() { curl_ -fsS --max-time 15 "$KEY/info" -o /dev/null 2>"$WORK/err"; }
+curl_() {  # URL [options]. The address holds the key: it goes in a file, not where "ps" shows it.
+  local u="$WORK/url${ON:+-$ON}"
+  printf 'url = "%s"\n' "${1//\"/%22}" > "$u"; shift
+  if [ "${#TLS[@]}" -gt 0 ]; then set -- "${TLS[@]}" "$@"; fi
+  curl -g -K "$u" "$@"
+}
+answers() { curl_ "$KEY/info" -fsS --connect-timeout "$CONNECT" --max-time 15 -o /dev/null 2>"$WORK/err"; }
+limit() { if command -v timeout >/dev/null 2>&1; then timeout "$CONNECT" "$@"; else "$@"; fi; }
 
 pin_cert() {  # a hub by IP has its own certificate: remember it at first contact
   local h p; h="$(key_host "$KEY")" p="$(key_port "$KEY")"
   is_ip "$h" || return 1
   if command -v openssl >/dev/null 2>&1; then
-    printf '' | openssl s_client -connect "$h:$p" -servername "$h" 2>/dev/null \
+    printf '' | limit openssl s_client -connect "$h:$p" -servername "$h" 2>/dev/null \
       | openssl x509 -outform pem > "$WORK/pin.pem" 2>/dev/null || true
   fi
   if [ ! -s "$WORK/pin.pem" ] && command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import ssl,sys; print(ssl.get_server_certificate((sys.argv[1].strip("[]"), int(sys.argv[2]))))' \
+    limit python3 -c 'import ssl,sys; print(ssl.get_server_certificate((sys.argv[1].strip("[]"), int(sys.argv[2]))))' \
       "$h" "$p" > "$WORK/pin.pem" 2>/dev/null || true
   fi
   [ -s "$WORK/pin.pem" ] || return 1
@@ -100,22 +110,29 @@ pin_cert() {  # a hub by IP has its own certificate: remember it at first contac
 }
 
 # The address in use does not answer. Pin its certificate if that is all that is missing, else try
-# the hub's other address and remember it.
+# the hub's other address and remember it. Both ways round: the one in the key may be back by now.
 find_way() {  # curl's exit code
-  [ "$TRIED_OTHER" = 0 ] || return 1
-  TRIED_OTHER=1
+  [ "$SWITCHED" -lt 2 ] || return 1           # both were tried and answered, and still nothing gets through
   local first="$KEY" other
-  if [ "$1" = 60 ] && [ "${#TLS[@]}" = 0 ] && pin_cert; then return 0; fi
-  other="$(other_address "$first")"
-  [ -n "$other" ] || return 1
+  if [ "$1" = 60 ] && [ "${#TLS[@]}" = 0 ] && pin_cert; then SWITCHED=$((SWITCHED + 1)); return 0; fi
+  if [ "$KEY" = "$GIVEN" ]; then other="$(other_address "$GIVEN")"; else other="$GIVEN"; fi
+  [ -n "$other" ] && [ "$other" != "$KEY" ] || return 1
   use_key "$other"
   if answers || { [ "${#TLS[@]}" = 0 ] && pin_cert; }; then
+    SWITCHED=$((SWITCHED + 1))
     echo "srv: ${first%/*} is out of reach from here; using ${KEY%/*}" >&2
-    ( umask 077; printf '%s %s\n' "${first%/*}" "${KEY%/*}" > "$WAY_FILE" ) 2>/dev/null || true
+    if [ "$KEY" = "$GIVEN" ]; then rm -f "$WAY_FILE"
+    else ( umask 077; printf '%s %s\n' "${GIVEN%/*}" "${KEY%/*}" > "$WAY_FILE" ) 2>/dev/null || true; fi
     return 0
   fi
   use_key "$first"
   return 1
+}
+learn_other() {  # HEADERS: the hub says at which other address it answers (another port, an own name)
+  local also; also="$(header "$1" x-fatllm-also)"
+  [[ "$also" =~ ^https://[A-Za-z0-9.:-]+$ ]] && [ "$also" != "${GIVEN%/*}" ] && [ "$also" != "$ALSO" ] || return 0
+  ALSO="$also"
+  ( umask 077; printf '%s %s\n' "${GIVEN%/*}" "$also" > "$ALSO_FILE" ) 2>/dev/null || true
 }
 
 explain() {  # curl's exit code -> a reason a person can use
@@ -143,13 +160,13 @@ net() {
   shift 3
   while :; do
     rcode=0
-    HTTP="$(curl_ -sS --connect-timeout 15 --max-time "$max" -D "$out.h" -o "$out" -w '%{http_code}' "$@" "$KEY$path" \
-      2>"$WORK/err")" || rcode=$?
+    HTTP="$(curl_ "$KEY$path" -sS --connect-timeout "$CONNECT" --max-time "$max" -D "$out.h" -o "$out" -w '%{http_code}' \
+      "$@" 2>"$WORK/err")" || rcode=$?
     if [ "$rcode" = 0 ]; then
-      case "$HTTP" in 502 | 503 | 504) WHY="$(head -c 300 "$out" 2>/dev/null | tr '\n' ' ')" ;; *) return 0 ;; esac
+      case "$HTTP" in 502 | 503 | 504) WHY="$(head -c 300 "$out" 2>/dev/null | tr '\n' ' ')" ;; *) SWITCHED=0; learn_other "$out"; return 0 ;; esac
     else
       WHY="$(explain "$rcode")"
-      if find_way "$rcode"; then continue; fi
+      if [ $((tries % 3)) = 0 ] && find_way "$rcode"; then continue; fi
     fi
     tries=$((tries + 1))
     [ "$tries" -le "${SRV_TRIES:-6}" ] || return 1
@@ -157,7 +174,7 @@ net() {
     sleep "$delay"; delay=$(( delay * 2 > 30 ? 30 : delay * 2 ))
   done
 }
-header() { tr -d '\r' < "$1.h" 2>/dev/null | awk -F': *' -v n="$2" 'tolower($1)==n{v=$2} END{print v}'; }
+header() { tr -d '\r' < "$1.h" 2>/dev/null | awk -F: -v n="$2" 'tolower($1)==n{v=$0; sub(/^[^:]*: */, "", v)} END{print v}'; }
 simple() {  # MAXTIME PATH [curl options]: a request whose answer is printed; 2 on an error
   local t="$WORK/simple"
   net "$t" "$@" || die "$WHY"
@@ -171,7 +188,7 @@ urlenc() {
     c="${s:i:1}"
     case "$c" in
       [a-zA-Z0-9.~_/-]) out+="$c" ;;
-      *) out+="$(printf '%%%02X' "'$c")" ;;
+      *) out+="$(printf '%%%02X' "$(( $(printf '%d' "'$c") & 255 ))")" ;;      # (bash 3 gives negative numbers)
     esac
   done
   printf '%s' "$out"
@@ -266,8 +283,8 @@ get_file() {  # REMOTE LOCAL: continues where it stopped when the connection dro
       out="$part-more" opts=(-H "Range: bytes=$have-")
       [ -z "$tag" ] || opts+=(-H "If-Range: $tag")
     fi
-    HTTP="$(curl_ -sS --connect-timeout 15 --speed-limit 1 --speed-time 60 -D "$WORK/get.h" -o "$out" -w '%{http_code}' \
-      ${opts[@]+"${opts[@]}"} "$KEY$path" 2>"$WORK/err")" || rcode=$?
+    HTTP="$(curl_ "$KEY$path" -sS --connect-timeout "$CONNECT" --speed-limit 1 --speed-time 60 -D "$WORK/get.h" -o "$out" \
+      -w '%{http_code}' ${opts[@]+"${opts[@]}"} 2>"$WORK/err")" || rcode=$?
     case "$HTTP" in
       200 | 206)
         [ -n "$tag" ] || tag="$(header "$WORK/get" etag)"
@@ -280,8 +297,8 @@ get_file() {  # REMOTE LOCAL: continues where it stopped when the connection dro
     esac
     rm -f "$part-more"
     [ "$rcode" != 0 ] || break
-    if find_way "$rcode"; then continue; fi
-    [ "$(size_of "$part")" -le "$have" ] || { tries=0 delay=1; }     # it moves forward: go on
+    [ "$(size_of "$part")" -le "$have" ] || { tries=0 delay=1 SWITCHED=0; }     # it moves forward: go on
+    if [ $((tries % 3)) = 0 ] && find_way "$rcode"; then continue; fi
     tries=$((tries + 1))
     [ "$tries" -le "${SRV_TRIES:-6}" ] || { rm -f "$part"; die "the download stopped: $(explain "$rcode")"; }
     echo "srv: the connection dropped at $(size_of "$part") bytes; going on in ${delay}s" >&2
@@ -321,12 +338,13 @@ esac
 case "$cmd" in
   key)
     [ -n "${2:-}" ] || die "usage: srv key '<key>'"
-    shift; k="$(clean_key "$*")"
+    shift; k="$*"; [ "$k" != - ] || k="$(cat)"
+    k="$(clean_key "$k")"
     [[ "$k" =~ ^https?://[^/]+/fat_[A-Za-z0-9_-]{20,}$ ]] || die "that does not look like a FATLLM key (https://host/fat_...)"
     BAKED_CERT=""
     [ ! -f "$CERT_FILE" ] || mv -f "$CERT_FILE" "$WORK/old-cert"      # a new key may be another hub
-    [ ! -f "$WAY_FILE" ] || mv -f "$WAY_FILE" "$WORK/old-way"
-    use_key "$k"
+    rm -f "$WAY_FILE" "$ALSO_FILE"
+    GIVEN="$k"; use_key "$k"
     rcode=0; answers || rcode=$?
     if [ "$rcode" != 0 ]; then
       if [ "$rcode" = 22 ]; then die "the hub answers, but does not accept this key (expired or rotated? 'fatllm key' shows the current one)"; fi
@@ -334,8 +352,7 @@ case "$cmd" in
       find_way "$rcode" || die "the server did not answer: $reason. Check 'fatllm status' on the server."
       [ ! -s "$CERT_FILE" ] || echo "self-signed certificate pinned ($CERT_FILE)"
     fi
-    ( umask 077; printf '%s\n' "$KEY" > "$KEY_FILE" )
-    [ ! -f "$WAY_FILE" ] || mv -f "$WAY_FILE" "$WORK/way"             # the working address is saved itself
+    ( umask 077; printf '%s\n' "$GIVEN" > "$KEY_FILE" )               # (the address that works is in $WAY_FILE)
     echo "key saved in $KEY_FILE"
     simple 20 /servers
     ;;
@@ -367,7 +384,8 @@ case "$cmd" in
     case "$3" in */) set -- "$1" "$2" "$3$(basename -- "$2")" "${4:-}" ;; esac
     q="path=$(urlenc "$3")$(onq)"
     [ -z "${4:-}" ] || q="$q&mode=$(urlenc "$4")"
-    simple 7200 "/file?$q" -T "$2" -H 'Expect:' --speed-limit 1 --speed-time 120
+    case "$2" in /* | ./*) f="$2" ;; *) f="./$2" ;; esac            # (curl reads "-" as stdin)
+    simple 7200 "/file?$q" -T "$f" -H 'Expect:' --speed-limit 1 --speed-time 120
     ;;
   *) printf '%s' "$*" > "$WORK/body"; run_body ;;
 esac
